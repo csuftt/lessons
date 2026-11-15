@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · 容器供应链安全：SBOM、签名与最小镜像 | 2026-11-16</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0070</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0069-opentelemetry-observability.html">上一期：OpenTelemetry 可观测性标准化</a> · <a href="https://www.bilibili.com/video/BV1VKsc6sEn8" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">云原生前沿 · 云原生系列第 4 讲（供应链安全篇）</p>
+  <h1>容器供应链安全：SBOM、签名与最小镜像</h1>
+  <p class="subtitle">你的应用镜像里有 137 个依赖包、4 个基础镜像层、1 个 CI 流水线——其中多少是你"亲手"放进去的？2024 年 xz 后门差一点就进了各大发行版的稳定版（CVSS 10.0，被一个微软工程师追查 500 毫秒 SSH 延迟时逮住）；2025 年 Sonatype 一年录得 45.4 万个新增恶意开源包，累计突破 123 万——开源供应链攻击已经工业化。这一讲把容器供应链的防线拆成三件事：<strong>SBOM 让你知道自己装了什么（透明），Sigstore 签名证明镜像没被调包（证明），最小镜像让攻击面从"整台 Debian"缩到"一个静态二进制"（瘦身）</strong>——外加把三条防线焊进 Kubernetes 准入控制。2026 坐标：欧盟 CRA 漏洞强制上报义务已于 2026 年 9 月生效，"答不出镜像里有什么"开始有法律价格。</p>
+  <div class="lesson-meta">
+    <span class="tag cat">☁️ 云原生前沿</span>
+    <span class="tag-date">📅 2026-11-16 · 第 70 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：三段真实剧本</h2>
+
+  <h3>剧本一：xz 后门——三年潜伏，500 毫秒露馅</h3>
+  <p>2024 年 3 月，微软工程师 Andres Freund 在做性能测试时注意到 Debian 测试版上 SSH 登录慢了约 500 毫秒，Valgrind 报错指向 liblzma。顺着这条线挖下去的东西让全行业后背发凉：压缩库 xz/liblzma 的 5.6.0/5.6.1 版本被植入后门（CVE-2024-3094，CVSS 10.0）。攻击者"Jia Tan"从 2021 年 10 月开始贡献代码，两年多时间耐心积累信任，配合马甲账号挤压力竭的原维护者，最终拿到发布权——<strong>后门不在 Git 仓库里，藏在只有发行版真正用来构建的发布 tarball 中</strong>（混淆的构建脚本 + 伪装成测试文件的二进制），构建时注入 liblzma，运行时钩走 sshd 的 RSA 密钥校验函数，拿到特定私钥的攻击者可以绕过认证直接 RCE。发现时后门已进入 Fedora Rawhide、Debian sid 等滚动版本，离主流发行版稳定版只差一步。<strong>三个教训：审 Git 仓库审不到 tarball 里的货；"维护者跑路/疲惫"本身就是供应链漏洞；救了全世界的是一次性能异常，不是任何一台扫描器</strong>。</p>
+
+  <h3>剧本二：Log4Shell 修了四年，还在被下载 4200 万次</h3>
+  <p>Sonatype 2026 年报告：Log4Shell（2021 年 12 月的漏洞）修复版本发布四年多之后，2025 年全球仍有 <strong>4200 万次易受攻击版本的下载</strong>——不是没有补丁，是没人知道自己哪里在用。xz 事件爆发当晚，全行业的第一个问题也是同一个句式："我们有没有在用 xz 5.6.0/5.6.1？在哪？"——答得出来的团队靠的是 SBOM（软件物料清单），答不出来的团队连夜 grep 构建脚本。Verizon 2026 DBIR：48% 的数据泄露涉及第三方（同比涨 60%）。</p>
+
+  <h3>剧本三：镜像仓库里的"李鬼"</h3>
+  <p>镜像仓库是供应链攻击的经典投毒位：tag 可变（今天推的 <code>latest</code> 和明天推的可以完全不是一个东西）、命名空间不校验（仿冒知名镜像的 typosquatting）、CI 凭据泄露后攻击者直接覆盖你仓库里的"官方"镜像。你的 K8s 集群默认信任仓库里的一切——<strong>"我们信任这个仓库"不是安全控制，只是信任声明；把声明换成密码学证明，才是准入控制该干的事</strong>。</p>
+
+  <div class="callout">
+    <span class="callout-title">一句话病灶</span>
+    <p><strong>容器供应链的三个盲区：不知道装了什么（依赖不可见）、不能证明没被调包（制品不可验）、装得太多（攻击面不可控）。对应三件武器：SBOM 管透明、签名管证明、最小镜像管攻击面——三条防线最终都要收敛到一个执行点：K8s 准入控制。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：三件武器各自解决什么问题</h2>
+
+  <h3>SBOM：镜像的成分表</h3>
+  <p>SBOM（Software Bill of Materials，软件物料清单）回答"这个制品里有什么"：每个依赖的名字、版本、来源、许可证。两大标准格式：<strong>SPDX</strong>（Linux 基金会，已 ISO/IEC 5962 标准化）与 <strong>CycloneDX</strong>（OWASP，ECMA-424，安全分析场景更常用；1.6 版起还支持密码物料清单 CBOM——<a href="0067-pqc-migration.html">0067</a> 讲过）。关键认知一：<strong>SBOM 的价值不在生成，在"出事时能 30 秒答出影响面"</strong>——xz 之夜答得出"我们没有 5.6.0"的团队，赢在清单早在 CI 里躺着。关键认知二：SBOM 也要防篡改——一份能被随手改写的成分表没有证据力，所以它通常作为签名证明（attestation）挂在镜像上（见下）。</p>
+
+  <h3>Sigstore：把"谁构建的"变成密码学事实</h3>
+  <p>Sigstore 是 Linux 基金会托管的开源签名体系，三个组件：<strong>Fulcio</strong>（证书机构：给"身份"签短时证书）、<strong>Rekor</strong>（透明日志：签名公开可查、不可抵赖）、<strong>cosign</strong>（CLI 工具，2026-10 当前 v3.1.x 线）。它的革命性在 <strong>keyless 模式</strong>：签名时临时生成一把一次性密钥，用 CI 平台的 OIDC 身份（比如 GitHub Actions 的 workflow 身份）向 Fulcio 换一张约 20 分钟有效的短时证书，签完密钥即焚，签名记录进 Rekor——<strong>没有需要保管的长期私钥，就没有能被偷的钥匙；验签时验证的是"这条流水线签的"，不是"某把钥匙签的"</strong>。对比旧世界：Docker Content Trust/Notary v1 死于密钥管理太重；传统 PGP 长期密钥泄露一次全部签名作废。配套概念 <strong>in-toto attestation</strong>：除了"我签了这个镜像"，还能挂"这是用什么源码、什么构建器、什么参数构建的"（SLSA provenance）、"这是当时的 SBOM"、"这是当时的扫描结果"——每份证明独立签名、独立验证。SLSA 等级（Build L1~L3）：L3 要求构建平台自身生成并签名 provenance，被入侵的构建任务无法伪造自己的出身证明。</p>
+
+  <h3>最小镜像：把"可能的攻击面"物理删除</h3>
+  <p>漏洞长在你没用的软件里。量化对比（2026-10 实测口径，Trivy/Grype 扫描）：<code>python:3.13</code> 完整镜像 394MB、515 个 CVE（其中 113 个 Critical/High）；<code>python:3.13-slim</code> 41MB、69 个 CVE；<code>distroless/python3-debian13</code> 21.5MB、64 个 CVE 但<strong>无 shell 无包管理器</strong>；Chainguard 的 Wolfi 系镜像 27MB、<strong>0 个 CVE（SLA 承诺）</strong>；静态二进制 + <code>distroless/static</code>（约 2MB）或 scratch，攻击面接近零。<strong>Distroless 的真正收益不在 CVE 计数（它继承 Debian 包），在于物理删除：没有 shell、没有 apt、没有 curl——入侵者拿不到工具</strong>。Go/Rust 静态编译是最佳搭配；解释型语言用 distroless 语言变体或 Chainguard。这笔账的另一面是运维代价：没 shell 排障要靠 <code>:debug</code> 变体或 0069 讲的可观测性提前铺好——<strong>最小镜像的排障成本是用观测覆盖换来的</strong>。</p>
+
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>防线</th><th>问题</th><th>回答</th><th>2026 标准位</th></tr></thead>
+    <tbody>
+      <tr><td><strong>SBOM</strong></td><td>里面有什么？</td><td>成分表：依赖/版本/来源</td><td>SPDX 3.0 / CycloneDX 1.7（ECMA-424）</td></tr>
+      <tr><td><strong>签名</strong></td><td>是谁构建的？被换过吗？</td><td>密码学证明：身份+出处</td><td>Sigstore（cosign v3 / Fulcio / Rekor）</td></tr>
+      <tr><td><strong>最小镜像</strong></td><td>能被打掉的面有多大？</td><td>物理删除：无 shell/无包管理器</td><td>distroless / Chainguard Wolfi</td></tr>
+      <tr><td><strong>准入</strong></td><td>谁来执行？</td><td>不合规镜像拒绝调度</td><td>Kyverno verifyImages / 策略引擎</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<!-- ================= 03 架构 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：一条生产级"构建→证明→准入"流水线</h2>
+
+  <h3>整体形状：四道关卡</h3>
+  <div class="diagram">
+  <svg viewBox="0 0 760 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="容器供应链四道关卡流水线">
+    <defs>
+      <linearGradient id="scabg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#1e2a3a"/><stop offset="1" stop-color="#16202e"/>
+      </linearGradient>
+    </defs>
+    <rect x="1" y="1" width="758" height="318" rx="12" fill="url(#scabg)" stroke="#3b4a5f"/>
+    <text x="24" y="34" fill="#8fa3ba" font-size="13">构建期生成证明 → 仓库随镜像存储 → 部署期准入核验：证明链断在任何一环，镜像就进不了集群</text>
+    <!-- 关卡1 -->
+    <rect x="24" y="56" width="164" height="128" rx="8" fill="#2b5d8f"/>
+    <text x="40" y="82" fill="#fff" font-size="13" font-weight="bold">① 多阶段构建</text>
+    <text x="40" y="104" fill="#cfe0f0" font-size="11">构建层：全量工具链</text>
+    <text x="40" y="122" fill="#cfe0f0" font-size="11">运行层：distroless/瘦基座</text>
+    <text x="40" y="140" fill="#cfe0f0" font-size="11">非 root + 只读根文件系统</text>
+    <text x="40" y="158" fill="#9fc0e0" font-size="11">按 digest 锁基座镜像</text>
+    <!-- 关卡2 -->
+    <rect x="212" y="56" width="164" height="128" rx="8" fill="#2b5d3f" stroke="#3f7a55"/>
+    <text x="228" y="82" fill="#b0ffc8" font-size="13" font-weight="bold">② 出证明</text>
+    <text x="228" y="104" fill="#d0ffe0" font-size="11">Syft 生成 SBOM</text>
+    <text x="228" y="122" fill="#d0ffe0" font-size="11">Trivy 扫描（阈值硬失败）</text>
+    <text x="228" y="140" fill="#d0ffe0" font-size="11">cosign keyless 签名</text>
+    <text x="228" y="158" fill="#a0e0b0" font-size="11">attest 挂 SBOM+provenance</text>
+    <!-- 关卡3 -->
+    <rect x="400" y="56" width="164" height="128" rx="8" fill="#8a6d2f"/>
+    <text x="416" y="82" fill="#fff" font-size="13" font-weight="bold">③ 仓库存储</text>
+    <text x="416" y="104" fill="#fff0d0" font-size="11">签名/SBOM 随镜像同仓</text>
+    <text x="416" y="122" fill="#fff0d0" font-size="11">tag 只做展示，digest 为准</text>
+    <text x="416" y="140" fill="#fff0d0" font-size="11">Rekor 透明日志可审计</text>
+    <text x="416" y="158" fill="#ffe0a0" font-size="11">CI 凭据最小化+轮换</text>
+    <!-- 关卡4 -->
+    <rect x="588" y="56" width="150" height="128" rx="8" fill="#7a3b3b" stroke="#a05555"/>
+    <text x="604" y="82" fill="#ffc8c8" font-size="13" font-weight="bold">④ 准入核验</text>
+    <text x="604" y="104" fill="#ffd8d8" font-size="11">Kyverno verifyImages</text>
+    <text x="604" y="122" fill="#ffd8d8" font-size="11">验签名身份=自家流水线</text>
+    <text x="604" y="140" fill="#ffd8d8" font-size="11">无签名 → 拒绝调度</text>
+    <text x="604" y="158" fill="#e0a0a0" font-size="11">审计+Enforce 双模式</text>
+    <!-- 底部：合规层 -->
+    <rect x="24" y="216" width="714" height="52" rx="8" fill="#3b4a5f"/>
+    <text x="40" y="238" fill="#fff" font-size="12" font-weight="bold">合规层：EU CRA 已生效（2026-09-11 漏洞强制上报 24h/72h）——SBOM 是"30 秒圈出受影响产品"的法定基础设施</text>
+    <text x="40" y="256" fill="#aabbcc" font-size="11">要求：能应监管要求即时提供 SPDX/CycloneDX 格式 SBOM；"不知道自己装了什么"从技术债升级为合规风险</text>
+    <path d="M188 120 L212 120" stroke="#8fa3ba" stroke-width="2"/>
+    <path d="M376 120 L400 120" stroke="#8fa3ba" stroke-width="2"/>
+    <path d="M564 120 L588 120" stroke="#8fa3ba" stroke-width="2"/>
+    <text x="24" y="298" fill="#8fa3ba" font-size="12">口诀：证明在构建期生成、随制品存储、在部署期核验——缺任何一环，防线都只是"报告"而不是"控制"。</text>
+  </svg>
+  </div>
+
+  <h3>关键决策一：签名身份绑定"流水线"，不绑定"人"</h3>
+  <p>keyless 验证的正确姿势是<strong>验证谓词要具体</strong>：<code>certificate-identity</code> 钉住你自己的 CI workflow 身份（如 <code>https://github.com/org/repo/.github/workflows/build.yml@refs/heads/main</code>），<code>certificate-oidc-issuer</code> 钉住 OIDC 提供方。<strong>最大的反模式是宽谓词</strong>——"任何经 Fulcio 签名的镜像都放行"等于放行全世界任何人在 Sigstore 公共实例上签过的任何镜像，等于没签。另一个常见错误是拿个人邮箱身份签名（开发机本地图方便），人员流动后验证规则全部失修——<strong>签名身份是工作负载身份，人只留 break-glass 通道</strong>。Rekor 依赖问题：验证侧支持离线（bundle 内嵌 inclusion proof），签名侧才需要 Rekor 在线——故障模式是"签不了新签名"而非"旧签名失效"，对多数部署可接受；完全不能容忍外部依赖的（气隙环境）走 KMS 钥匙模式或自托管 Sigstore 栈。</p>
+
+  <h3>关键决策二：扫描是门禁不是报告，阈值必须"硬失败"</h3>
+  <p>扫描器（Trivy/Grype）放进 CI 的价值取决于发现 Critical 时流水线<strong>是标红还是继续</strong>。工程上分两档：新增漏洞硬失败（基线外的 Critical/High 阻断合并），存量漏洞走基线豁免+限期修复（对账下架）。配套两条纪律：<strong>按 digest 锁基座镜像</strong>（tag 会漂移，digest 不会），<strong>基座镜像随上游修复节奏重建</strong>（distroless 每周级、Chainguard 每日级——你锁的 digest 不会自动获得修复，重建节奏是你的责任）。xz 的教训在这里补刀：<strong>0-day 后门任何扫描器都抓不到</strong>（它是未知恶意代码不是已知漏洞），所以扫描之外必须有人工/行为的异常侦查层——性能基线（500ms 的 SSH 延迟就是这么救的世界的）、维护者变更审计、tarball 与 Git 源一致性比对。</p>
+
+  <h3>关键决策三：准入控制是三条防线的执行点</h3>
+  <p>所有构建期控制都是"承诺"，只有准入控制是"执法"——K8s 的 ValidatingAdmission 链路里验签（Kyverno 的 <code>verifyImages</code> / 策略引擎），不通过就拒绝调度。落地节奏用<strong>双模式推进</strong>：先 Audit（只记录不阻断，摸清存量镜像的签名覆盖率），再按命名空间分批 Enforce——这与 <a href="0062-k8s-network-policy.html">0062</a> 网络策略"先全量放行再按周收紧"是同一套治理剧本。存量镜像是最大阻力：跑了好几年的第三方/商业镜像没有签名，Enforce 前必须给它们一条重签通道（拉取→扫描→用平台身份重签→入仓），否则上线第一天全集群瘫痪。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三段起步动作</h2>
+
+  <h3>第一段：多阶段构建 + distroless，镜像从 800MB 到 20MB</h3>
+  <pre><code class="language-dockerfile"># 阶段一：构建（全量工具链，随便重）
+FROM golang:1.24 AS build
+WORKDIR /src
+COPY . .
+# CGO_ENABLED=0 出静态二进制，运行层才能用 distroless/static
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/server
+
+# 阶段二：运行层（约 2MB，无 shell 无包管理器，非 root）
+# 按 digest 锁基座：tag 会漂，digest 不会
+FROM gcr.io/distroless/static-debian12@sha256:4376c...nonroot
+COPY --from=build --chown=nonroot:nonroot /out/app /app
+USER nonroot:nonroot          # distroless 默认 65532，显式声明
+ENTRYPOINT ["/app"]
+# 效果：镜像 ~20MB；攻击者拿到 RCE 也没有 shell/wget/perl 可用</code></pre>
+  <p>三个细节值回票价：<code>-trimpath</code> 去掉二进制里的构建机路径（不泄漏 CI 目录结构）；<code>CGO_ENABLED=0</code> 是用 static 基座的前提；<code>--chown</code> 让文件属主与运行用户一致。Java 生态对应 <code>distroless/java* </code> 或 <a href="0058-graalvm-native-image-aot.html">0058</a> 讲过的 GraalVM native image（静态二进制+static 基座同款思路）。</p>
+
+  <h3>第二段：CI 里出三件证明——签名、SBOM、扫描</h3>
+  <pre><code class="language-bash"># CI（GitHub Actions，已配 OIDC token 权限：id-token: write）
+# ① 生成 SBOM（Syft，SPDX 格式）并作为 attestation 挂到镜像 digest 上
+syft registry.example.com/pay/web-app@sha256:8a35e8... -o spdx-json > sbom.json
+cosign attest --yes --predicate sbom.json --type spdxjson \
+  registry.example.com/pay/web-app@sha256:8a35e8...
+
+# ② 扫描：Critical 硬失败（exit code 非零即阻断流水线）
+trivy image --exit-code 1 --severity CRITICAL,HIGH \
+  registry.example.com/pay/web-app@sha256:8a35e8...
+
+# ③ keyless 签名：OIDC 身份换短时证书，签名进 Rekor，无长期私钥
+cosign sign --yes registry.example.com/pay/web-app@sha256:8a35e8...
+
+# ④ 本地验签（谓词必须具体：钉死 issuer + workflow 身份）
+cosign verify \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='https://github.com/myorg/.*/build.yml@refs/heads/main' \
+  registry.example.com/pay/web-app@sha256:8a35e8...</code></pre>
+  <p>注意签名对象永远是 <strong>digest 不是 tag</strong>（tag 可重指，digest 不可变）。三件证明都挂在镜像所在仓库、随 digest 索引——消费端按需独立验证。SBOM 这里已经不只是工程资产：CRA 要求制造商能应监管要求即时提供 SBOM——<strong>CI 里顺手生成的这份文件，就是合规证据链的第一环</strong>。</p>
+
+  <h3>第三段：Kyverno 准入验签——无签名镜像拒绝进集群</h3>
+  <pre><code class="language-yaml"># 未签名/签名身份不对的镜像，在 Admission 阶段直接拒绝
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signature
+spec:
+  validationFailureAction: Audit   # 先 Audit 摸底，覆盖率达标的命名空间切 Enforce
+  background: true                 # 存量工作负载也出报告
+  rules:
+    - name: verify-cosign-keyless
+      match:
+        any:
+          - resources: { kinds: [Pod] }
+      verifyImages:
+        - imageReferences: ["registry.example.com/*"]
+          attestors:
+            - entries:
+                - keyless:
+                    subject: "https://github.com/myorg/*/.github/workflows/build.yml@refs/heads/main"
+                    issuer: "https://token.actions.githubusercontent.com"
+          # 效果：无签名的第三方镜像、被覆盖 tag 的镜像、非自家流水线签的镜像
+          # 全部在调度前被拒——"信任仓库"升级为"密码学验证"</code></pre>
+  <p>推进节奏参考：Audit 跑两周拿存量基线 → 新镜像强制（新命名空间/新服务先管住）→ 存量给重签通道（拉取→扫描→平台身份重签）分批 Enforce。<strong>验收标准写清楚：目标命名空间内签名覆盖率 100%，Enforce 后误拒率接近零</strong>——这个基线同时也是 <a href="0062-k8s-network-policy.html">0062</a> 网络策略、<a href="0044-k8s-configmap-secret.html">0044</a> 密钥治理之外，平台安全底座的第三根柱子。</p>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>供应链攻击已工业化，防线要"可执行"：</strong>Sonatype 2026——2025 年新增 45.4 万恶意包、累计 123 万；Verizon 2026 DBIR——48% 数据泄露涉及第三方；xz 后门证明：恶意代码可以藏在 tarball 里躲过一切代码审查，三年耐心换一次 CVSS 10.0。</li>
+    <li><strong>SBOM 的价值在"那一夜"：</strong>生成是顺手的事（Syft 一行命令），价值在 xz/Log4Shell 爆发当晚 30 秒答出"我们在不在影响面内"——Log4Shell 修复四年后仍有 4200 万次漏洞版本下载，缺的从来不是补丁是清单；CRA 2026-09 起漏洞 24h 强制上报，SBOM 已是法定基础设施。</li>
+    <li><strong>Sigstore keyless 把密钥管理问题连根拔掉：</strong>OIDC 身份换 20 分钟短时证书、密钥即焚、签名进 Rekor 透明日志——验证谓词必须钉死"自家流水线身份"，宽谓词等于没签；签名对象永远是 digest 不是 tag。</li>
+    <li><strong>最小镜像的收益是物理删除：</strong>python:3.13 完整镜像 515 个 CVE/394MB，distroless/Chainguard 把它压到 64→0 个 CVE/20MB 且无 shell 无包管理器——攻击者拿到 RCE 也没有工具可用；代价是排障靠 debug 变体与可观测性提前铺路。</li>
+    <li><strong>准入控制让防线从报告变成执法：</strong>构建期签名/SBOM/扫描都是承诺，Kyverno verifyImages 在调度前验证才是执行——Audit 摸底、增量 Enforce、存量给重签通道，三步走完"不验签不进集群"。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：300 个存量镜像、零签名的集群，要在两个季度内做到"无签名不进集群"——你的路线图怎么画？</summary>
+    <div class="details-body">
+      <p>背景：公司核心平台 3 个 K8s 集群、300+ 存量镜像在跑（其中约 40 个第三方/商业镜像，没有源码），镜像来源横跨 Docker Hub、自建 Harbor、云厂商仓库；现有 CI 是 Jenkins 与 GitHub Actions 混用。CTO 拍板"供应链安全今年必须落地"，但业务方最怕的是"升级那天全集群起不来"。三问：<strong>① 路线图分几步，每步的验收标准是什么，怎么保证业务方全程无感？② 40 个无源码的第三方镜像怎么办——重签的合规与安全边界在哪？③ Jenkins 混用环境下 keyless 签名身份怎么统一？以及：如果明天早上爆出又一个"xz 级"0-day，你的体系能在多长时间内答出影响面？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 三步走：先"看得见"，再"签得上"，最后"卡得住"——每步可独立验收、可回退。</strong>第一步（Q1 上半）：平台侧就位——Syft+Trivy 进 CI 模板（新流水线默认开启）、Harbor 开启镜像签名存储与 SBOM 附件、Kyverno 全集群 Audit 模式跑基线；验收=<strong>全量镜像 SBOM 覆盖（这一步不管签名，先把"装了什么"的账建起来——这也是 CRA 侧的第一道合规底）+ Audit 报告摸清 300 个镜像里有多少已有签名（大概率接近零）</strong>。第二步（Q1 下半～Q2 上）：签名覆盖——自家应用镜像随发版流水线全部过 cosign keyless 签名（Jenkins/GHA 统一身份策略见③）；验收=发版镜像签名覆盖率 100%、验签走通全链路（CI 签→Harbor 存→Kyverno 验）。第三步（Q2 下半）：分批 Enforce——先管增量（新命名空间/新服务强制 Enforce），存量按命名空间分批切，每批切换前用 Audit 数据确认该空间签名覆盖率 100%；验收=目标命名空间 Enforce 且误拒率≈0。<strong>业务方无感的关键在节奏：签名是流水线自动加的（开发者零操作），Enforce 是分批切的（每批先 Audit 两周），回退预案是命名空间级关策略（秒级）</strong>。</p>
+      <p><strong>② 第三方镜像重签：信任语义要说清——平台签的不是"这镜像安全"，是"这镜像经过了我们的入口检查"。</strong>流程：从上游按 digest 拉取（不可变锚点）→ Trivy 扫描过阈值 → 漏洞与来源记录在案 → 用平台身份（专门的 third-party 重签 workflow）重签并入 Harbor 受控仓库 → 部署清单全部改指内部仓库。三个边界必须文档化：其一，重签证明的谓词是"passed our intake scan at date X"，不是上游作者的签名——不要冒充上游出处（那是伪造证明）；其二，商业镜像先查厂商是否已提供签名（越来越多厂商已上 Sigstore/Notation），有就验厂商签名+记录 digest，没有才走重签；其三，<strong>重签通道本身要防滥用：谁都能把任意镜像"洗白"进内仓，等于防线内鬼化——重签 workflow 要有审批环节与来源 digest 白名单</strong>。这 40 个镜像同时是推动"供应商 SBOM 条款进采购合同"的最佳筹码（CRA 时代上游给 SBOM 会越来越成为默认）。</p>
+      <p><strong>③ 身份统一：签名的主体是"构建平台的工作负载身份"，不是人也不是工具品牌。</strong>Jenkins 侧两条路：Jenkins 也支持 OIDC 令牌（配 Workload Identity Federation 对接 Fulcio），或更务实的过渡方案——Jenkins 构建的镜像由一个"平台代理签名步骤"统一签名（Jenkins 产物推到中间仓库→代理 job 用受控身份拉取并签名→推 Harbor），代价是多一跳、证明的是"平台收过"而非"这条流水线产出"。长期正确方向是把 Jenkins 迁到与 GHA 同一套 OIDC 信任根下（或者干脆借这次项目推动 CI 收敛——供应链治理是 CI 现代化最好的立项理由）。<strong>最后一问是全套体系的试金石：xz 级 0-day 爆发时，答案速度=SBOM 覆盖率×可查询性。体系建成后：按 CVE 反查 SBOM 库（Harbor/Dependency-Track）30 秒出受影响镜像清单→按清单反查运行工作负载（Kyverno background 报告或库存系统）分钟级出影响面→重签通道当天出修复版。如果这个链路答不出来，说明第一步的"看得见"还没真正做到——供应链安全的终极形态不是防线多深，是出事那晚你睡得着。</strong></p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://docs.sigstore.dev/" target="_blank" rel="noopener">Sigstore 官方文档</a>——cosign keyless 签名/验证、Fulcio 证书模型、Rekor 透明日志的一手出处。</p>
+    <p>延伸：SLSA 安全框架（slsa.dev）、CycloneDX/SPDX 规范、Kyverno verifyImages 文档、Sonatype《2026 State of the Software Supply Chain》、Verizon 2026 DBIR、xz 后门公开复盘（Andres Freund 的 oss-security 披露邮件）、<a href="0062-k8s-network-policy.html">0062 网络策略</a>（准入治理同款剧本）、<a href="0067-pqc-migration.html">0067 PQC 迁移</a>（CycloneDX CBOM 同源）、<a href="0058-graalvm-native-image-aot.html">0058 GraalVM</a>（静态二进制瘦身另一路）、<a href="0064-iot-device-identity-ota-security.html">0064 固件签名与灰度</a>（设备侧信任链对照）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0069-opentelemetry-observability.html">← 上一期：OpenTelemetry 可观测性标准化</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 70 期 · 云原生前沿系列 · 下期回十类技术栈循环</p>
+  <p>🤖 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
