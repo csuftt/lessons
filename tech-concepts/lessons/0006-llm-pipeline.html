@@ -216,9 +216,49 @@
   <p>想让多个请求不排队，就得上<strong>批处理</strong>：把多个请求拼成一批一起算，吞吐能上去，但每个请求的单体延迟会变长——这就是"高峰期慢一点"的根本原因。Databricks 提到连续批处理（continuous batching）比传统动态批处理吞吐高 <strong>10~20 倍</strong>，这也是 vLLM 这类引擎的立身之本。</p>
 </section>
 
-<!-- ================= 06 KV 缓存与 PagedAttention ================= -->
+<!-- ================= 06 训练的硬件门槛 ================= -->
 <section>
-  <h2><span class="sec-num">06</span>KV 缓存：让 decode 不重算前文</h2>
+  <h2><span class="sec-num">06</span>为什么训练比推理更吃硬件</h2>
+  <p>前面两节把两条账都算过一遍，并排放在一起，硬件门槛的差距就出来了：</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th></th><th>训练</th><th>推理</th></tr></thead>
+      <tbody>
+        <tr><td>显存构成</td><td>权重 + 梯度 + 优化器状态 + <strong>激活值</strong></td><td>权重 + KV 缓存</td></tr>
+        <tr><td>单卡够不够</td><td>7B 就要约 122GB，<strong>必须多卡</strong></td><td>量化后 7B、70B 都能单卡</td></tr>
+        <tr><td>卡间互联</td><td>梯度要不停同步，靠 NVLink 级互联</td><td>不要求（多卡只为扩吞吐）</td></tr>
+        <tr><td>算子需求</td><td>前向 + <strong>反向</strong> + 优化器 + 集合通信</td><td>只要前向</td></tr>
+        <tr><td>运行时长与容错</td><td>连跑几周，一张卡掉线要断点续训</td><td>单次请求失败，重试即可</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>其中推理完全不需要、训练却躲不掉的一项是<strong>激活值</strong>。Hugging Face 的训练显存博客把它写成公式：</p>
+  <div class="codeblock term">
+    <div class="code-head"><div class="dots"><i></i><i></i><i></i></div><span>训练显存 = 参数 + 优化器状态 + max(梯度+中间值, 激活值)</span><button class="copy">复制命令</button></div>
+    <pre><code><span class="t-cmt"># 原文一句话：模型保留激活值，因为反向传播要用这些张量</span>
+<span class="t-cmt"># 推理没有反向过程 → torch.no_grad() 下这些张量根本不用留</span>
+<span class="t-cmt"># 规模：A × batch × 序列长度（线性增长，不是常数）</span></code></pre>
+  </div>
+  <p>这块账有多大？博客拿 Qwen2.5-1.5B 实测：<strong>每个输入 token 约 506 万个激活值</strong>，而激活总量按 <code>A × batch × 序列长度</code> 线性增长。也就是说，推理时你只要装得下权重和 KV，训练时还要装下一整个 batch 在每一层留下的中间结果——序列翻倍，这块就翻倍。</p>
+
+  <h3>为什么国产芯片先从推理切入</h3>
+  <p>你观察到的现象（推理能适配、训练难）不是巧合，上面那张表的每一行都在解释它：</p>
+  <ul class="key-points">
+    <li><strong>算子面小一个量级</strong>：推理只需要前向算子（矩阵乘、注意力、归一化、softmax）。训练还要每个前向算子的<strong>反向版本</strong>、优化器算子（Adam 的动量/方差更新）、混合精度转换、以及 all-reduce / all-gather / reduce-scatter 这些集合通信算子。少一个，整条训练链就断在那个算子上。</li>
+    <li><strong>生态绑定更深</strong>：训练框架（Megatron-LM、DeepSpeed、PyTorch FSDP）的分布式实现，深度依赖 NVIDIA 的 NCCL 通信库、cuBLAS、cuDNN 和 FlashAttention 这类 CUDA 内核。国产卡要把这一整套换成自己的实现——昇腾走的是 CANN（相当于昇腾的 CUDA 那一层）加 torch_npu 插件这条路。</li>
+    <li><strong>推理单卡就够，训练必须跨卡</strong>：量化后的 7B/70B 单卡能跑，推理厂商可以先做"单卡可用"；而训练从第一张卡开始就要解决梯度同步，卡间互联是更难补的短板。</li>
+    <li><strong>验证成本完全不同</strong>：推理一个请求几秒钟，出错立刻能复现；训练要跑几周、几万亿词元，数值误差和算子 bug 往往到很晚才暴露，排查代价高一个量级。</li>
+  </ul>
+  <p>社区现状也印证这个分工：vLLM 的昇腾后端（vllm-ascend）是社区维护的硬件插件，定位就是 <strong>inference / llm-serving</strong>，支持 Transformer、MoE、Embedding、多模态各类模型；而训练侧要对接的是另一整套框架与通信库。</p>
+  <div class="rule"><span class="mark">⚠</span><div class="txt">
+    <strong>别推成"国产卡只能推理"</strong>
+    <p class="why">准确的说法是：<strong>推理侧的软件栈成熟度明显领先</strong>。昇腾本身有训练产品线与 MindSpore 框架，训练适配一直在推进；只是训练要求的算子覆盖、通信库、框架集成是"全都要"，补齐周期天然比推理长。判断一个卡能不能用来训练，看的不是跑分，是"你要用的框架 + 你要用的算子 + 你要的并行策略"这三样有没有被支持</p>
+  </div></div>
+</section>
+
+<!-- ================= 07 KV 缓存与 PagedAttention ================= -->
+<section>
+  <h2><span class="sec-num">07</span>KV 缓存：让 decode 不重算前文</h2>
   <p>Decode 是逐词的，算到第 1001 个词时，前面 1000 个词的注意力结果本来要全部重算——<strong>KV 缓存</strong>（键值缓存）把这些算好的 K、V 向量存起来复用，每步只算新词。Hugging Face 文档的对比很干净：不用缓存，每步注意力成本随序列长度<strong>二次方</strong>增长；用缓存，降到<strong>线性</strong>。省的是计算，付的是显存。</p>
   <div class="rule"><span class="mark">⚠</span><div class="txt">
     <strong>KV 缓存是推理专属，训练时必须关</strong>
@@ -279,7 +319,7 @@
 
 <!-- ================= 07 前缀缓存命中 ================= -->
 <section>
-  <h2><span class="sec-num">07</span>缓存命中：前缀一样，就别再算一遍</h2>
+  <h2><span class="sec-num">08</span>缓存命中：前缀一样，就别再算一遍</h2>
   <p>既然 KV 缓存能存下来、还能跨请求共享，那么自然可以更进一步：<strong>把这个请求的前缀算好的 KV 块留着，下一个请求前缀一样，直接拿来用</strong>。这就是<strong>前缀缓存</strong>（prefix caching），各家 API 叫法不同——上下文缓存（context caching）、提示词缓存（prompt caching），机制是同一个。</p>
   <p>判断"前缀是否一样"靠哈希。vLLM 的设计文档写得很具体：每个块的哈希 = <strong>父块哈希 + 本块 token + 额外信息</strong>（如 LoRA 适配器编号），默认 sha256；只有<strong>填满的块</strong>才会被缓存（"We only cache full blocks."）。命中后跳过的是<strong>重复的 prefill 计算</strong>——官方把它叫"almost a free lunch"（近乎白吃的午餐）。</p>
   <p>服务商那一层，规则更硬。三家的一手原文：</p>
@@ -310,7 +350,7 @@
 
 <!-- ================= 08 访问：账单 ================= -->
 <section>
-  <h2><span class="sec-num">08</span>访问：为什么输出永远比输入贵</h2>
+  <h2><span class="sec-num">09</span>访问：为什么输出永远比输入贵</h2>
   <p>回到最开始第四个困惑。看 DeepSeek 的公开价目（每百万 token，低谷期）：</p>
   <div class="tbl-wrap">
     <table>
@@ -353,7 +393,7 @@
 
 <!-- ================= 09 规则与坑 ================= -->
 <section>
-  <h2><span class="sec-num">09</span>规则与坑</h2>
+  <h2><span class="sec-num">10</span>规则与坑</h2>
   <div class="rule"><span class="mark">⚠</span><div class="txt">
     <strong>B 是个数，不是字节</strong>
     <p class="why">7B = 70 亿个参数；文件大小 = 参数个数 × 每参数字节数。bf16 约 15GB，INT4 约 4GB——压的从来不是参数个数，是每个数的存储宽度</p>
@@ -382,7 +422,7 @@
 
 <!-- ================= 10 今日带走 ================= -->
 <section>
-  <h2><span class="sec-num">10</span>今日带走</h2>
+  <h2><span class="sec-num">11</span>今日带走</h2>
   <ul class="key-points">
     <li>参数在训练时被写、推理时只读；B 是参数<strong>个数</strong>，文件大小 = 个数 × 每参数字节。</li>
     <li>量化压的是每个数的宽度：bf16 2 字节 → 8 位 1 字节 → 4 位 0.5 字节；8B 模型 16GB → 8GB → 4~5GB。</li>
@@ -395,7 +435,7 @@
 
 <!-- ================= 11 随堂小测 ================= -->
 <section>
-  <h2><span class="sec-num">11</span>随堂小测</h2>
+  <h2><span class="sec-num">12</span>随堂小测</h2>
   <div class="quiz" data-title="大模型的参数与缓存">
     <span class="quiz-score"></span>
     <div class="quiz-q" data-answer="2">
@@ -443,7 +483,7 @@
 
 <!-- ================= 12 延伸阅读 ================= -->
 <section>
-  <h2><span class="sec-num">12</span>延伸阅读</h2>
+  <h2><span class="sec-num">13</span>延伸阅读</h2>
   <div class="card card-highlight">
     <h4>🎯 Primary Sources</h4>
     <p>训练显存 16Ψ 的原文分解：<a href="https://arxiv.org/abs/1910.02054" target="_blank" rel="noopener">ZeRO（2019）</a>；计算量 6N 与非嵌入参数 N：<a href="https://arxiv.org/abs/2001.08361" target="_blank" rel="noopener">Scaling Laws for Neural Language Models（2020）</a>；PagedAttention 与 KV 显存利用率、块机制、吞吐 2~4 倍：<a href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noopener">Efficient Memory Management for LLM Serving（vLLM, 2023）</a>。</p>
@@ -452,7 +492,9 @@
     <h4>📚 相关阅读</h4>
     <p><strong>量化与显存</strong>：<a href="https://huggingface.co/docs/transformers/main/en/quantization/overview" target="_blank" rel="noopener">Hugging Face · Quantization overview</a>（bf16 / 8 位 / 4 位 的显存尺度、20+ 方法、GGUF 反量化）；</p>
     <p><strong>Prefill / Decode 与批处理</strong>：<a href="https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices" target="_blank" rel="noopener">Databricks · LLM Inference Performance Engineering</a>（TTFT / TPOT 公式、compute-bound 与 memory-bound、连续批处理 10~20 倍）；</p>
+    <p><strong>训练显存与激活值</strong>：<a href="https://huggingface.co/blog/train_memory" target="_blank" rel="noopener">HF · Model training anatomy</a>（训练显存公式、激活值为何必须保留、每 token 506 万激活值实测）；</p>
     <p><strong>KV 缓存</strong>：<a href="https://huggingface.co/docs/transformers/main/en/cache_explanation" target="_blank" rel="noopener">HF · Cache explanation</a>（二次方 → 线性、"训练勿开"警告）；</p>
+    <p><strong>推理侧的国产适配</strong>：<a href="https://github.com/vllm-project/vllm-ascend" target="_blank" rel="noopener">vllm-ascend</a>（昇腾 NPU 上的 vLLM 后端，定位 inference / llm-serving）；</p>
     <p><strong>前缀命中规则</strong>：<a href="https://developers.openai.com/api/docs/guides/prompt-caching" target="_blank" rel="noopener">OpenAI prompt caching</a>、<a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching" target="_blank" rel="noopener">Anthropic prompt caching</a>、<a href="https://api-docs.deepseek.com/guides/kv_cache" target="_blank" rel="noopener">DeepSeek 上下文硬盘缓存</a>、<a href="https://docs.vllm.ai/en/latest/design/prefix_caching.html" target="_blank" rel="noopener">vLLM prefix caching 设计</a>。</p>
   </div>
 </section>
