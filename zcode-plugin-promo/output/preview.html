@@ -1,0 +1,77 @@
+<!DOCTYPE html><html lang=zh-CN><head><meta charset=utf-8><title>预览 · 把 ZCode 装进 JetBrains</title><style>
+body{margin:0;background:#f6f1e7;font-family:'MiSans','Microsoft YaHei',sans-serif;color:#3d3929}
+header{padding:28px 40px 8px}header h1{margin:0 0 4px;font-size:26px}header p{margin:0;color:#8a8070;font-size:14px}
+main{max-width:1040px;margin:0 auto;padding:12px 20px 60px}
+.card{background:#fffdf8;border:1px solid #e5dcc8;border-radius:14px;padding:18px 18px 14px;margin:18px 0;box-shadow:0 2px 10px rgba(90,70,30,.06)}
+.head{display:flex;align-items:center;gap:12px;margin-bottom:12px}.head h2{margin:0;font-size:17px}
+.badge{background:#d97757;color:#fff;border-radius:999px;padding:3px 12px;font-size:12px;white-space:nowrap}
+.frame{position:relative;width:960px;height:540px;overflow:hidden;border-radius:8px;border:1px solid #e5dcc8;background:#faf6ec}
+.frame iframe{width:1920px;height:1080px;border:0;transform:scale(0.5);transform-origin:0 0;pointer-events:none}
+.sub{position:absolute;left:8%;right:8%;bottom:5%;background:rgba(12,14,18,.82);color:#fff;text-align:center;padding:7px 10px;font-size:15px;line-height:1.4;border-radius:5px}
+.narr{margin-top:10px;font-size:14px;line-height:1.7;color:#5c5648;background:#f4eee0;border-radius:8px;padding:8px 12px}
+</style></head><body><header><h1>把 ZCode 装进 JetBrains · 分镜预览</h1><p>共 13 页 · 第一人称自述基调 · 重点=多工作区 + worktree，其次手机远程 + 电脑操作 · 底部黑条为字幕示意</p></header><main>
+  <section class=card>
+    <div class=head><span class=badge>01 · 标题</span><h2>把 ZCode 装进 JetBrains</h2></div>
+    <div class=frame><iframe src='slides/slide_001.html' loading=lazy></iframe><div class=sub>这个插件是我自己业余时间写的，把我天天在用的 ZCode 编码助手，搬进了 JetBrains</div></div>
+    <div class=narr><b>口播：</b>这个插件是我自己业余时间写的，把我天天在用的 ZCode 编码助手，搬进了 JetBrains。开源免费，自己也一直在用，今天拿出来给大家看看。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>02 · 金句</span><h2>为什么写它</h2></div>
+    <div class=frame><iframe src='slides/slide_002.html' loading=lazy></iframe><div class=sub>起因很简单：我平时用 IDEA 和 PyCharm 写代码，也一直用 ZCode 干活，但它只有命令行版</div></div>
+    <div class=narr><b>口播：</b>起因很简单：我平时用 IDEA 和 PyCharm 写代码，也一直用 ZCode 干活，但它只有命令行版。来回切终端实在别扭，就花了些业余时间自己写了一个。写完自己天天用，顺手开源了，没想到也帮到了一些人。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>03 · 截图</span><h2>多工作区：一个窗口，管好几个项目</h2></div>
+    <div class=frame><iframe src='slides/slide_003.html' loading=lazy></iframe><div class=sub>先说我最常用的功能，多工作区</div></div>
+    <div class=narr><b>口播：</b>先说我最常用的功能，多工作区。平时手上好几个项目同时推进，以前得开好几个 IDE 窗口来回切。现在可以把别的项目目录直接挂进当前 IDE，一个标签一个项目，各自跑各自的会话，互不干扰。挂进来用的是 IDE 官方的模块机制，跟原生目录一样。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>04 · 截图</span><h2>会话按目录分组，一眼分得清</h2></div>
+    <div class=frame><iframe src='slides/slide_004.html' loading=lazy></iframe><div class=sub>挂进来的目录，历史会话会自动按目录分组，每个目录一个色块，标签颜色跟着目录走</div></div>
+    <div class=narr><b>口播：</b>挂进来的目录，历史会话会自动按目录分组，每个目录一个色块，标签颜色跟着目录走。编辑器里右键，还能把文件或者选中的代码，直接发到另一个项目的会话里，跨项目协作很顺手。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>05 · 截图</span><h2>Worktree：AI 在副本里干活，不碰你的目录</h2></div>
+    <div class=frame><iframe src='slides/slide_005.html' loading=lazy></iframe><div class=sub>接下来说我认为最有意思的一个，Worktree</div></div>
+    <div class=narr><b>口播：</b>接下来说我认为最有意思的一个，Worktree。它是 git 自带的能力，但命令行用起来挺绕。我在插件里把它做成输入框上方的一个开关：打开，AI 就在一个独立的副本里干活，用的是当前提交的快照，你的原目录一动不动。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>06 · 截图</span><h2>副本就长在项目树里</h2></div>
+    <div class=frame><iframe src='slides/slide_006.html' loading=lazy></iframe><div class=sub>副本会出现在 IDE 的项目树里，跟普通目录一样展开</div></div>
+    <div class=narr><b>口播：</b>副本会出现在 IDE 的项目树里，跟普通目录一样展开。改了哪些文件、提交了什么，一眼就能看到，双击直接看 diff。不满意？把副本删了重来就行，会话记录还给你留着。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>07 · 截图</span><h2>满意了，一句话合并回去</h2></div>
+    <div class=frame><iframe src='slides/slide_007.html' loading=lazy></iframe><div class=sub>干得不错，就跟 AI 说一句合并回原分支，它自己合好，提交行上打个绿勾</div></div>
+    <div class=narr><b>口播：</b>干得不错，就跟 AI 说一句合并回原分支，它自己合好，提交行上打个绿勾。整个过程不用碰命令行，也不用担心搞坏手头的工作。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>08 · 截图</span><h2>手机远程：出门也能让电脑干活</h2></div>
+    <div class=frame><iframe src='slides/slide_008.html' loading=lazy></iframe><div class=sub>手机远程是我出差时用得最多的</div></div>
+    <div class=narr><b>口播：</b>手机远程是我出差时用得最多的。扫个码连上，手机上就能看桌面 IDE 里的会话、发消息、切模型。晚上在外面想到个事，掏出手机就能让家里的电脑上的 AI 接着干。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>09 · 截图</span><h2>电脑操作：AI 自己动手</h2></div>
+    <div class=frame><iframe src='slides/slide_009.html' loading=lazy></iframe><div class=sub>电脑操作也挺有意思</div></div>
+    <div class=narr><b>口播：</b>电脑操作也挺有意思。打开之后，AI 能看到整个桌面，自己开应用、点按钮、敲键盘。比如让它打开记事本记点东西，全程它自己操作，做完还会截图给你看。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>10 · 卡片</span><h2>日常还带着这些</h2></div>
+    <div class=frame><iframe src='slides/slide_010.html' loading=lazy></iframe><div class=sub>平时用得多的还有流式对话、计划审批、目标模式、内嵌浏览器，就不挨个说了，都在插件里</div></div>
+    <div class=narr><b>口播：</b>平时用得多的还有流式对话、计划审批、目标模式、内嵌浏览器，就不挨个说了，都在插件里。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>11 · 数字</span><h2>开源免费</h2></div>
+    <div class=frame><iframe src='slides/slide_011.html' loading=lazy></iframe><div class=sub>项目是 MIT 协议开源的，插件本身免费，AI 用量走你自己的 ZCode 账号</div></div>
+    <div class=narr><b>口播：</b>项目是 MIT 协议开源的，插件本身免费，AI 用量走你自己的 ZCode 账号。设置中心十个页签，界面五种语言。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>12 · 清单</span><h2>两步装好</h2></div>
+    <div class=frame><iframe src='slides/slide_012.html' loading=lazy></iframe><div class=sub>安装两步：第一步装插件，市场搜 ZC GUI，或者 GitHub 下载安装包</div></div>
+    <div class=narr><b>口播：</b>安装两步：第一步装插件，市场搜 ZC GUI，或者 GitHub 下载安装包；第二步，本机装好 ZCode 命令行并登录，环境自检会一步步提示你。</div>
+  </section>
+  <section class=card>
+    <div class=head><span class=badge>13 · 金句</span><h2>就这样</h2></div>
+    <div class=frame><iframe src='slides/slide_013.html' loading=lazy></iframe><div class=sub>地址在视频简介里</div></div>
+    <div class=narr><b>口播：</b>地址在视频简介里。用着有问题欢迎提 issue，觉得有用点个 star，谢谢大家。</div>
+  </section></main></body></html>

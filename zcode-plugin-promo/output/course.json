@@ -1,0 +1,109 @@
+{
+  "title": "把 ZCode 装进 JetBrains",
+  "subtitle": "一个业余开发者开源的 IDE 插件 · 免费",
+  "theme": "claude",
+  "voice": "qwen:xunanchuan_v3.1",
+  "publish": {
+    "tid": 231,
+    "tags": ["ZCode", "JetBrains插件", "IDEA", "AI编程", "开源项目"],
+    "cover": "frames/slide_001.png",
+    "desc_link_line": "GitHub：https://github.com/csuftt/zcode-jetbrains-plugin（插件市场搜 ZC GUI 也可安装）"
+  },
+  "slides": [
+    {
+      "layout": "title",
+      "title": "把 ZCode 装进 JetBrains",
+      "subtitle": "一个业余开发者开源的 IDE 插件 · 免费",
+      "narration": "这个插件是我自己业余时间写的，把我天天在用的 ZCode 编码助手，搬进了 JetBrains。开源免费，自己也一直在用，今天拿出来给大家看看。"
+    },
+    {
+      "layout": "quote",
+      "title": "为什么写它",
+      "quote": "只有终端版太别扭，干脆自己写个 IDE 插件",
+      "source": "—— 一个天天写代码的普通用户",
+      "narration": "起因很简单：我平时用 IDEA 和 PyCharm 写代码，也一直用 ZCode 干活，但它只有命令行版。来回切终端实在别扭，就花了些业余时间自己写了一个。写完自己天天用，顺手开源了，没想到也帮到了一些人。"
+    },
+    {
+      "layout": "image",
+      "title": "多工作区：一个窗口，管好几个项目",
+      "image": "images/multi-workspace-tabs-wide.png",
+      "narration": "先说我最常用的功能，多工作区。平时手上好几个项目同时推进，以前得开好几个 IDE 窗口来回切。现在可以把别的项目目录直接挂进当前 IDE，一个标签一个项目，各自跑各自的会话，互不干扰。挂进来用的是 IDE 官方的模块机制，跟原生目录一样。"
+    },
+    {
+      "layout": "image",
+      "title": "会话按目录分组，一眼分得清",
+      "image": "images/history-directory-chips-wide.png",
+      "narration": "挂进来的目录，历史会话会自动按目录分组，每个目录一个色块，标签颜色跟着目录走。编辑器里右键，还能把文件或者选中的代码，直接发到另一个项目的会话里，跨项目协作很顺手。"
+    },
+    {
+      "layout": "image",
+      "title": "Worktree：AI 在副本里干活，不碰你的目录",
+      "image": "images/worktree-standby-toggle-wide.png",
+      "narration": "接下来说我认为最有意思的一个，Worktree。它是 git 自带的能力，但命令行用起来挺绕。我在插件里把它做成输入框上方的一个开关：打开，AI 就在一个独立的副本里干活，用的是当前提交的快照，你的原目录一动不动。"
+    },
+    {
+      "layout": "image",
+      "title": "副本就长在项目树里",
+      "image": "images/worktree-uncommitted.png",
+      "caption": "副本节点内展开提交与未提交改动 · 双击看 diff",
+      "narration": "副本会出现在 IDE 的项目树里，跟普通目录一样展开。改了哪些文件、提交了什么，一眼就能看到，双击直接看 diff。不满意？把副本删了重来就行，会话记录还给你留着。"
+    },
+    {
+      "layout": "image",
+      "title": "满意了，一句话合并回去",
+      "image": "images/worktree-merge-back.png",
+      "caption": "跟 AI 说一句合并回原分支 · 提交行绿勾标识已合并",
+      "narration": "干得不错，就跟 AI 说一句合并回原分支，它自己合好，提交行上打个绿勾。整个过程不用碰命令行，也不用担心搞坏手头的工作。"
+    },
+    {
+      "layout": "image",
+      "title": "手机远程：出门也能让电脑干活",
+      "image": "images/remote-pairing-wide.png",
+      "narration": "手机远程是我出差时用得最多的。扫个码连上，手机上就能看桌面 IDE 里的会话、发消息、切模型。晚上在外面想到个事，掏出手机就能让家里的电脑上的 AI 接着干。"
+    },
+    {
+      "layout": "image",
+      "title": "电脑操作：AI 自己动手",
+      "image": "images/computer-use-wide.png",
+      "narration": "电脑操作也挺有意思。打开之后，AI 能看到整个桌面，自己开应用、点按钮、敲键盘。比如让它打开记事本记点东西，全程它自己操作，做完还会截图给你看。"
+    },
+    {
+      "layout": "cards",
+      "title": "日常还带着这些",
+      "cards": [
+        { "name": "流式对话", "desc": "思考、工具调用实时可见" },
+        { "name": "计划审批", "desc": "动手前先出计划等你点头" },
+        { "name": "目标模式", "desc": "定个目标，自己多轮推进" },
+        { "name": "内嵌浏览器", "desc": "AI 要查资料自己开浏览器" }
+      ],
+      "narration": "平时用得多的还有流式对话、计划审批、目标模式、内嵌浏览器，就不挨个说了，都在插件里。"
+    },
+    {
+      "layout": "stats",
+      "title": "开源免费",
+      "stats": [
+        { "value": "MIT", "label": "开源协议" },
+        { "value": "10", "unit": "页签", "label": "设置中心" },
+        { "value": "5", "unit": "种", "label": "界面语言" }
+      ],
+      "narration": "项目是 MIT 协议开源的，插件本身免费，AI 用量走你自己的 ZCode 账号。设置中心十个页签，界面五种语言。"
+    },
+    {
+      "layout": "checklist",
+      "title": "两步装好",
+      "items": [
+        { "ok": true, "text": "插件市场搜 ZC GUI 一键安装", "note": "或 GitHub Releases 下载 zip 磁盘安装" },
+        { "ok": true, "text": "本机装好 ZCode 命令行并登录", "note": "插件环境自检会逐项提示" },
+        { "ok": true, "text": "IDEA / PyCharm 全家桶通用", "note": "2023.3 起的版本都支持" }
+      ],
+      "narration": "安装两步：第一步装插件，市场搜 ZC GUI，或者 GitHub 下载安装包；第二步，本机装好 ZCode 命令行并登录，环境自检会一步步提示你。"
+    },
+    {
+      "layout": "quote",
+      "title": "就这样",
+      "quote": "GitHub 搜 zcode-jetbrains-plugin",
+      "source": "开源免费 · 欢迎 issue 与 star",
+      "narration": "地址在视频简介里。用着有问题欢迎提 issue，觉得有用点个 star，谢谢大家。"
+    }
+  ]
+}
