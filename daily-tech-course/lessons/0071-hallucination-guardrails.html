@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · 幻觉治理与 Guardrails：给会说话的系统装安全带 | 2026-11-20</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0071</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0070-container-supply-chain-security.html">上一期：容器供应链安全</a> · <a href="https://www.bilibili.com/video/BV1gVsv6mE4W" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">AI 大模型应用 A 位 · AI 平台系列第 5 讲（可靠性与护栏篇；0070 预告的十类循环 AI 位首期，连 2 期第 1 期）</p>
+  <h1>幻觉治理与 Guardrails：给会说话的系统装安全带</h1>
+  <p class="subtitle">大模型上线后最贵的故障，不是宕机，是一本正经地胡说。2023 年纽约律师引用 ChatGPT 编造的六个判例被法院罚款 5000 美元；2024 年加拿大航空被自己的客服机器人"承诺"了不存在的退票政策，判赔成立；到 2026 年 10 月，全球法院认定 AI 编造引用的案件已积累 <strong>2217 起</strong>。幻觉率有多高？给足文档做摘要，最好的模型约 1~2.5%；换成闭卷冷门事实，<strong>15~40%</strong>。这一讲把幻觉从"玄学问题"变回"工程对象"：为什么评测制度在奖励瞎猜、幻觉率怎么量、分层防线怎么搭（接地、拒答、验证器、护栏框架）、以及为什么 Guardrails 该长在编排层而不是网关层。2026 坐标：欧盟 AI 法案透明度条款已于 2026-08-02 生效——<strong>用户必须知道自己在和 AI 说话，合成内容必须机器可读标记</strong>。</p>
+  <div class="lesson-meta">
+    <span class="tag cat">🤖 AI 大模型应用</span>
+    <span class="tag-date">📅 2026-11-20 · 第 71 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：三笔已经判决的账</h2>
+
+  <h3>剧本一：六个不存在的判例——Mata v. Avianca</h3>
+  <p>2023 年 6 月，纽约南区联邦法院对两名律师开出 5000 美元罚单：他们提交的诉讼文书引用了六个司法判例，全部是 ChatGPT 编造的——有案号、有判决引文、有法官签名，但<strong>一个都不存在</strong>。被对方律师质疑后，他们还回去问 ChatGPT"这些案例是真的吗"，模型答"是真的"，于是把编造的"判决书全文"也提交了。法院的处罚理由值得每个架构师抄下来：<strong>罚的不是用 AI，是"事后坚持不验证"</strong>。这个模板在过去三年被反复复刻——专用案例追踪数据库到 2026 年 10 月已收录 2217 起同类案件，2026 年新增速度约每天 5 起。</p>
+
+  <h3>剧本二：加拿大航空——机器人说的算公司说的</h3>
+  <p>2024 年 2 月，不列颠哥伦比亚省民事仲裁庭判加拿大航空赔偿乘客 650.88 加元。案由：官网客服机器人告诉奔丧购票的乘客"可以先买票、事后 90 天内申请丧亲差价退款"，而航司真实政策要求起飞前预审。航司的抗辩很"架构师"——机器人是"有独立思考能力的独立实体，其言论是算法自主生成的，公司不应买单"。仲裁庭的裁定只有一句：<strong>公司要为自己 AI 的对外承诺负责，如同对雇员的话负责一样</strong>。你设计客服 Agent 时省掉的每一个验证器，将来都是法务桌上的一份证据。</p>
+
+  <h3>剧本三：车间里的第三次幻觉——停线两小时</h3>
+  <p>一个制造业知识库问答的通用剧本：老师傅退休、维修知识进 RAG，头两周惊艳；第三周夜班，模型把 A 产线 2023 年的老参数当成 B 产线现行参数输出，措辞笃定、带页码引用——页码是编的。夜班员工没有能力也没有习惯去核对每一处数字，停线两小时后老维护经理电话里一句话点破病根：<strong>"它错了的时候，声音和对了的时候一模一样。"</strong>这是幻觉的工程本质：错误不携带任何不确定性的信号。</p>
+
+  <div class="callout">
+    <span class="callout-title">一句话病灶</span>
+    <p><strong>幻觉不是 bug，是下一 token 预测的统计本性 + 评测制度对"瞎猜"的长期奖励；它不能被修没，只能被架构性地"圈养"——任务接地、不确定时拒答、输出验证、运行时护栏、出事可观测，五层一起才叫治理。任何一层单独存在都会被流量冲垮。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：幻觉从哪来、被什么奖励</h2>
+
+  <h3>病根一：预训练在"猜"，强化学习在奖励"猜得像真的"</h3>
+  <p>OpenAI 2025 年 9 月论文《Why Language Models Hallucinate》（Kalai 等）把机制说透了。预训练是密度估计：训练语料只有"正确句子"没有"错误标注"，一个只见过一次的稀有事实（某人的生日、某篇博士论文题目）在统计上与成千上万个"长得像它的字符串"不可区分——<strong>幻觉起源于二分类错误，模型再大也消不干净</strong>。更要命的是评测制度：主流基准按"答对率"打分，瞎猜有非零期望得分，"我不知道"保证零分——按这套记分，<strong>会猜的模型永远排在诚实的模型前面</strong>。论文里的对照（SimpleQA，GPT-5 系统卡口径）：</p>
+
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>模型</th><th>拒答率</th><th>答对率</th><th>错误率</th></tr></thead>
+    <tbody>
+      <tr><td>GPT-5-thinking-mini</td><td><strong>52%</strong></td><td>22%</td><td><strong>26%</strong></td></tr>
+      <tr><td>o4-mini（上一代）</td><td>1%</td><td>24%</td><td><strong>75%</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>看准确率，o4-mini 还高两个点；看错误率，它错了三倍——<strong>排行榜奖励的恰恰是那个更容易编造的模型</strong>。架构师的读法：别拿榜单准确率当选型依据，要看"它说出口的话里有多少是编的"（错误率）和"不知道时是否闭嘴"（拒答率）。Anthropic 的电路追踪研究还发现一个反直觉机制：模型内部"默认拒答回路"本来是开着的，"认出这个名字"的特征会把它关掉——于是模型认得人名却不知道事实时，拒答被抑制，编造就开始了。</p>
+
+  <h3>病根二：任务决定幻觉率，模型只排第二</h3>
+  <p>2026 年基准口径（Vectara HHEM / RAGTruth / 长尾事实题）：给足文档做<strong>摘要</strong>，前沿模型幻觉率约 1.0~2.5%；<strong>RAG 问答</strong>（要融合检索片段与参数知识）4~9%；<strong>闭卷长尾事实</strong>（冷门历史/技术细节/训练截止后的事件）15~40%，训练截止后事件最高到 60%。头部分常识事实只有 1~3%。<strong>同一个模型，换个任务幻觉率差 20 倍</strong>——所以治理的第一刀永远切在任务设计上：事实性回答必须配检索或工具，把"闭卷"从架构里禁止掉；引用文献、产品参数、价格日期这类"生日型事实"（唯一、稀有、不可推理）是重灾区，默认不信任模型记忆。</p>
+
+  <h3>解药一：校准的拒答——把"不知道"变回合法输出</h3>
+  <p>论文给出的修法是改记分：错误答案的罚分要重于不确定，适当的 abstention（拒答）给部分分。厂商已在跟进：新一代推理模型拒答率显著上升（上表 52% vs 1%），错误率随之大幅下降。<strong>工程上这意味着：拒答是质量信号不是缺陷，业务方"它老说不知道"的投诉要翻译成"它把错误率压掉了三分之二"；同时产品要设计好拒答的降级路径（转人工/换渠道/给部分答案+标注不确定），否则拒答会把体验打穿。</strong></p>
+
+  <h3>解药二：验证器产业——用确定性程序审判概率输出</h3>
+  <p>既然模型自己不可信，就在输出后面挂一层确定性程序。2026 年的护栏框架生态已经分层成型：<strong>Guardrails AI</strong>（Python 验证器架构，PII 检测/毒性/结构校验/事实核查，验证器市场可插拔，单次验证 50~200ms）；<strong>NVIDIA NeMo Guardrails</strong>（Colang 声明式对话轨道，五阶段挂点：输入/对话/检索/执行/输出，适合对话流治理，Apache 2.0）；<strong>Llama Guard</strong>（开源安全分类器，结构化输出安全/不安全+类别码，误报率约为通用模型当审查员的三分之一）；商业线 Lakera Guard 主攻注入检测，Azure AI Content Safety 提供托管扎实度检测（RAG 场景校验答案是否真被引用内容支持，文本分类约 52ms）。<strong>没有一个框架覆盖全部层，生产系统普遍是组合拳</strong>——这也是后面架构篇的核心议题。</p>
+</section>
+
+<!-- ================= 03 架构 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：五层防线与放置位置</h2>
+
+  <h3>整体形状：从"提示词求它别说"到"五层圈养"</h3>
+  <div class="diagram">
+  <svg viewBox="0 0 760 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="幻觉治理五层防线">
+    <defs>
+      <linearGradient id="grdbg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#1e2a3a"/><stop offset="1" stop-color="#16202e"/>
+      </linearGradient>
+    </defs>
+    <rect x="1" y="1" width="758" height="328" rx="12" fill="url(#grdbg)" stroke="#3b4a5f"/>
+    <text x="24" y="34" fill="#8fa3ba" font-size="13">五层防线：前两层压低幻觉发生率，后三层拦住漏网者——放置位置在编排层，不在模型侧也不在网关侧</text>
+    <!-- L1 接地 -->
+    <rect x="24" y="54" width="222" height="118" rx="8" fill="#2b5d3f" stroke="#3f7a55"/>
+    <text x="40" y="80" fill="#b0ffc8" font-size="13" font-weight="bold">L1 接地（Grounding）</text>
+    <text x="40" y="102" fill="#d0ffe0" font-size="11">RAG 检索/工具调用替代闭卷</text>
+    <text x="40" y="120" fill="#d0ffe0" font-size="11">要求引用+引用可回查</text>
+    <text x="40" y="138" fill="#d0ffe0" font-size="11">事实从"生成"变"转录"</text>
+    <text x="40" y="156" fill="#a0e0b0" font-size="11">幻觉率 15~40% → 4~9%</text>
+    <!-- L2 拒答 -->
+    <rect x="268" y="54" width="222" height="118" rx="8" fill="#2b5d8f"/>
+    <text x="284" y="80" fill="#cfe0f0" font-size="13" font-weight="bold">L2 拒答（Abstention）</text>
+    <text x="284" y="102" fill="#cfe0f0" font-size="11">检索置信度低 → 明确说不知道</text>
+    <text x="284" y="120" fill="#cfe0f0" font-size="11">降级路径：转人工/部分答案</text>
+    <text x="284" y="138" fill="#cfe0f0" font-size="11">拒答率是质量信号</text>
+    <text x="284" y="156" fill="#9fc0e0" font-size="11">误报拦截在用户之前</text>
+    <!-- L3 验证器 -->
+    <rect x="512" y="54" width="226" height="118" rx="8" fill="#8a6d2f"/>
+    <text x="528" y="80" fill="#fff0d0" font-size="13" font-weight="bold">L3 输出验证（Validators）</text>
+    <text x="528" y="102" fill="#fff0d0" font-size="11">事实核查：句子级 NLI 扎实度</text>
+    <text x="528" y="120" fill="#fff0d0" font-size="11">引用存在性：链接/编号可回查</text>
+    <text x="528" y="138" fill="#fff0d0" font-size="11">结构/schema/PII/禁语</text>
+    <text x="528" y="156" fill="#ffe0a0" font-size="11">失败→重写/降级/拦截</text>
+    <!-- L4 护栏框架 -->
+    <rect x="24" y="188" width="222" height="92" rx="8" fill="#6d4a8a"/>
+    <text x="40" y="214" fill="#e8d0f8" font-size="13" font-weight="bold">L4 运行时护栏</text>
+    <text x="40" y="236" fill="#e8d0f8" font-size="11">输入轨：注入/越权/PII 入口</text>
+    <text x="40" y="254" fill="#e8d0f8" font-size="11">输出轨+话题边界+动作白名单</text>
+    <text x="40" y="272" fill="#c8a8e8" font-size="11">NeMo / Guardrails AI / Llama Guard</text>
+    <!-- L5 观测 -->
+    <rect x="268" y="188" width="222" height="92" rx="8" fill="#7a3b3b" stroke="#a05555"/>
+    <text x="284" y="214" fill="#ffc8c8" font-size="13" font-weight="bold">L5 幻觉可观测</text>
+    <text x="284" y="236" fill="#ffd8d8" font-size="11">幻觉率仪表盘进版本卡</text>
+    <text x="284" y="254" fill="#ffd8d8" font-size="11">拦截/拒答/重写分桶告警</text>
+    <text x="284" y="272" fill="#e0a0a0" font-size="11">含用户反馈回流评测集</text>
+    <!-- 放置位置 -->
+    <rect x="512" y="188" width="226" height="92" rx="8" fill="#3b4a5f"/>
+    <text x="528" y="212" fill="#fff" font-size="12" font-weight="bold">放哪：编排层</text>
+    <text x="528" y="234" fill="#c8d4e0" font-size="11">能拿到检索片段/工具结果</text>
+    <text x="528" y="252" fill="#c8d4e0" font-size="11">能走重试与降级分支</text>
+    <text x="528" y="270" fill="#c8d4e0" font-size="11">Agent 有会话上下文可判</text>
+    <path d="M246 113 L268 113" stroke="#8fa3ba" stroke-width="2"/>
+    <path d="M490 113 L512 113" stroke="#8fa3ba" stroke-width="2"/>
+    <path d="M135 172 L135 188" stroke="#8fa3ba" stroke-width="2"/>
+    <path d="M379 172 L379 188" stroke="#8fa3ba" stroke-width="2"/>
+    <path d="M625 172 L625 188" stroke="#8fa3ba" stroke-width="2"/>
+  </svg>
+  </div>
+
+  <h3>关键决策一：护栏放编排层，还是网关层？</h3>
+  <p><a href="0059-ai-gateway.html">0059 AI 网关</a>讲过网关是"入口/账房/保险丝"，护栏是保险丝的一部分——但 2026 年的实践分化出清晰的分工线：<strong>与内容无关的通用防线（PII 脱敏、注入扫描、禁语、模型级内容策略）放网关，策略集中、统一治理；需要业务上下文的验证（引用回查、事实核查、数值校验、话题边界）放编排层</strong>——因为编排层手里有检索片段和工具结果，能做"答案是否真被引用内容支持"的判断，还能把验证失败路由到重写/降级分支；网关只知道一问一答，做不了这件事。<strong>把扎实度检测塞进网关，等于让路由器去理解语义</strong>——延迟上去了，判断还是错的。</p>
+
+  <h3>关键决策二：幻觉率进版本卡，当成 SLO 管</h3>
+  <p>治理的闭环在度量：上线前用领域评测集量"事实性错误率/拒答率/引用命中率"三项，上线后周级回归——<strong>任何提示词、模型、检索参数的变更都可能在别处把幻觉率推高</strong>（换个切块粒度、换个 rerank 模型都算变更）。阈值建议从业务容忍度倒推：对外的产品参数问答，事实错误率的容忍度应该是零头（&lt;0.5%），因为每一次都是 0071 开头那种判决书的种子。拒答率要设双向阈值：太高说明检索覆盖不足或阈值过严，太低说明模型又在硬猜。</p>
+
+  <h3>关键决策三：延迟预算从第一天算</h3>
+  <p>护栏不是免费的：正则/轻量扫描个位数毫秒，NeMo 对话轨 GPU 下单次约 50ms 内，Guardrails AI 单验证器 50~200ms（模型型验证器贵、正则型便宜），句子级 NLI 扎实度检测是另一次推理调用。朴素堆满可以叠出 300ms+。<strong>工程纪律：便宜检查在前快速失败，贵的分类器只给过了前几关的流量；护栏预算写进延迟 SLA</strong>，别等压测才发现答案多走了三跳。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三段能落地的骨架</h2>
+
+  <h3>实战一：引用必须可回查——"生成时带证据，出站前验存在"</h3>
+  <p>治理幻觉最划算的一招不是更好的模型，是<strong>强制引用+出站验证</strong>。生成侧要求每个事实句带 <code>[n]</code> 引用标记；出站前用确定性程序核对：编号在检索结果范围内、引用片段与句子有语义支持（NLI 或扎实度 API）。有编造引用（编号不存在/片段对不上）→ 打回重写或降级。一段最小骨架：</p>
+
+  <pre class="codeblock"><code># 出站验证：引用存在性 + 扎实度（编排层，非网关）
+def check_answer(answer, contexts):
+    # 1) 引用存在性：[n] 必须指向真实检索块
+    cited = set(re.findall(r"\[(\d+)\]", answer))
+    if any(int(n) &gt;= len(contexts) for n in cited):
+        return Verdict("rewrite", "引用编号越界")
+    # 2) 扎实度：逐句核对是否被引用片段支持（NLI/扎实度服务）
+    for sent in split_sentences(answer):
+        ev = [contexts[int(n)] for n in cited_in(sent)]
+        if not is_supported(sent, ev):   # 调分类器，阈值可配
+            return Verdict("rewrite", f"无依据: {sent[:30]}")
+    # 3) 事实句零引用 → 拒答，不硬放行
+    if has_uncited_facts(answer):
+        return Verdict("abstain", "存在无引用事实句")
+    return Verdict("pass", "")</code></pre>
+
+  <p>这套逻辑把 0066 讲的"上下文工程"再往前推一步：进窗的内容要高信号，<strong>出窗的答案要可审计</strong>。车间剧本里那类"带页码引用但页码是编的"，在第二关就死掉。</p>
+
+  <h3>实战二：拒答与降级路径——"不知道"要说得体面</h3>
+  <p>拒答不是终点，是一组分支。检索置信度低于阈值（top-1 相似度/ rerank 分数）→ 模板化拒答+建议（"知识库未覆盖，可转人工/换问法"）；部分接地（两问只答上一问）→ 答可答的+标注不确定；数值/参数类硬事实零引用 → 直接拒。关键设计：<strong>拒答话术也是产品文案，要给用户"下一步"；拒答事件进 L5 观测按桶统计，每周回填评测集与知识库缺口清单</strong>——拒答数据就是知识库的待办事项。</p>
+
+  <h3>实战三：护栏框架的组合姿势</h3>
+  <p>2026 年生产常见组合：网关层挂 PII 脱敏+注入扫描（通用、无业务语义）；编排层用 Guardrails AI 验证器做输出结构+事实核查（Python 原生、可插拔）；对话类应用再加 NeMo 的 Colang 轨道管话题边界（"只聊本产品，不聊竞品/不承诺退款"）。NeMo 的五阶段挂点（输入/对话/检索/执行/输出）意味着检索前也能挂轨——检索关键词先过一遍净化，注入攻击在进检索前就被稀释。落地顺序建议：<strong>先 L1/L2（零框架成本，提示词+编排代码就能做），有流量数据后再上 L3/L4 框架——护栏框架本身也有幻觉问题：验证器误报会把正确答案拦掉，所以验证器也要有评测集</strong>。</p>
+
+  <div class="note">
+    <p><strong>容量与合规两笔账：</strong>延迟账——五层全开的组合预算 200~400ms（正则前置+NLI 后置的分层设计），对客服/知识问答无感，对实时对话要砍层；合规账——EU AI 法案透明度义务 2026-08 已生效：对话界面必须告知"你在和 AI 交互"，合成内容要机器可读标记（存量系统宽限到 2026-12-02）；面向公众的信息类文本要有编辑责任或显著标注。护栏拦截日志同时是合规证据链：出事时能证明"我们检查过什么"。</p>
+  </div>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>幻觉是统计本性+制度奖励，不是能修没的 bug：</strong>预训练的密度估计注定对"生日型事实"犯错；评测按答对率打分，瞎猜有分、拒答零分——排行榜在系统性地奖励编造。SimpleQA 对照：拒答 52% 的模型错误率 26%，拒答 1% 的错误率 75%，而后者准确率还高两点。</li>
+    <li><strong>任务决定幻觉率，模型只排第二：</strong>同一模型，接地摘要 1~2.5%、RAG 4~9%、闭卷长尾 15~40%。治理第一刀切任务设计：架构上禁止闭卷回答事实题，引用/参数/价格类默认不信模型记忆。</li>
+    <li><strong>五层防线缺一不可：</strong>接地（L1）压发生率、拒答（L2）拦不确定、验证器（L3）审出站内容、护栏框架（L4）管输入输出与话题、可观测（L5）把幻觉率当 SLO 进版本卡——前两层零框架成本，先做。</li>
+    <li><strong>护栏放编排层不是网关层：</strong>需要检索片段与工具结果的验证（引用回查/扎实度/数值校验）只有编排层能做；通用防线（PII/注入/禁语）归网关。验证器自己也要评测——误报拦截正确答案同样是事故。</li>
+    <li><strong>幻觉的责任已经进入判例与法条：</strong>Mata 罚"坚持不验证"，加拿大航空案确立"AI 说的算公司说的"；EU AI 法案透明度条款 2026-08 生效，合成内容机器可读标记。护栏日志就是合规证据链。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：对外 AI 客服三期上线的幻觉防线怎么排兵布阵？拒答多了业务方投诉，你拿什么数据顶回去？</summary>
+    <div class="details-body">
+      <p>背景：公司要上一个直接对外的 AI 客服（产品参数、订单状态、退换政策三类问题），业务方最怕"答错上新闻"，产品经理最怕"答不上被投诉"。你是这个系统的架构师，工期三个迭代。三问：<strong>① 三个迭代的防线排布顺序与每期验收标准？② 拒答率上升引发的"变笨了"投诉，你用什么数据框架回应？③ 如果只能保一层，保哪层，为什么？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 排布顺序按"单位成本压错误率"排序，先便宜后贵：</strong>第一迭代只做 L1+L2——订单状态这类问题根本不该让模型"生成"，走工具调用拿结构化数据再模板渲染（幻觉率直接归零）；产品参数与退换政策走 RAG 强制引用+检索置信度拒答，验收=评测集（真实历史问题 300 条+人工标注）上事实错误率&lt;0.5%、拒答有降级出口。第二迭代上 L3 出站验证——引用存在性（纯代码、零延迟争议）先上，扎实度 NLI 对参数/政策两个高风险意图灰度，验收=编造引用拦截率 100%、NLI 误报率&lt;2%（误报=正确答案被打回，要用人工抽检量）。第三迭代才上 L4 框架与 L5 仪表盘——网关 PII/注入扫描、编排层话题边界（禁承诺、禁竞品）、幻觉率/拒答率/拦截分桶进周报与版本卡。<strong>不反过来做的原因：没有 L1/L2 的流量数据，你不知道该给哪类问题配什么验证器，框架先行=为想象中的敌人买装备</strong>。</p>
+      <p><strong>② 用"错误率-拒答率-覆盖率"三角回应，拒绝单指标叙事：</strong>产品经理看到的是拒答率涨了；你要展示的是同一评测集上<strong>错误率从 x% 掉到 y%、其中多少是"会引发订单/法律后果的硬错误"</strong>，再把拒答分桶拆开：知识库缺口的（补内容，给清单）、检索没召回的（调检索，给 case）、模型明明知道但阈值过严的（调阈值，给样本）。三桶各自有去处、有负责人、有周环比——<strong>拒答数据变成知识库与检索的待办清单，"变笨了"的讨论就从情绪变成工程</strong>。再补一刀：拿 0071 开头两个判例的金额做机会成本——拒答一次的客诉成本 vs 错误承诺一次的法务成本，不在一个量级。</p>
+      <p><strong>③ 只保一层保 L1（接地）：</strong>幻觉率的任务弹性（15~40% → 4~9%）说明接地是杠杆最大的一层——错误率降一个数量级，后面每层的压力都小一个数量级；而且 L1 是唯一"负成本"的：RAG 基础设施本来就要建，强制引用顺手就做。L2 依赖 L1（没有检索置信度这个信号，拒答无从触发）；L3 没有 L1 的引用结构就没有核对对象；L4/L5 是治理深化。反过来说：<strong>只有 L1 没有 L3，接地残留的 4~9% 依然会漏到用户面前——所以"只保一层"是排序题的答案，不是架构的终点</strong>。真正不可妥协的是：订单状态这类"可工具化"的问题永远不允许模型闭卷生成——那一类答案的正确率必须是 100%，因为它根本不该经过概率。</p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://openai.com/index/why-language-models-hallucinate/" target="_blank" rel="noopener">OpenAI《Why Language Models Hallucinate》</a>——幻觉的统计学成因、评测奖励瞎猜的机制、SimpleQA 拒答/错误率对照的一手出处。</p>
+    <p>延伸：OpenAI 论文全文（Kalai/Zhang/Nachum/Vempala）、Vectara HHEM 幻觉排行榜、RAGTruth 基准、Guardrails AI 文档与验证器市场、NVIDIA NeMo Guardrails（Colang 五阶段轨道）、Llama Guard 模型卡、EU AI Act Article 50 透明度条款（2026-08-02 生效）、Mata v. Avianca 制裁令与 Air Canada 案裁定书、<a href="0066-context-window-engineering.html">0066 上下文窗口工程</a>（进窗的信号密度）、<a href="0065-agent-memory-state-management.html">0065 记忆投毒三道闸</a>（输入侧防线同构）、<a href="0059-ai-gateway.html">0059 AI 网关</a>（通用防线归网关的分工）、<a href="0025-rag-retrieval-augmented-generation.html">0025 RAG 基础</a>（检索质量归它）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0070-container-supply-chain-security.html">← 上一期：容器供应链安全</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 71 期 · AI 大模型应用系列 · 下期继续 AI 线</p>
+  <p>🤖 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
