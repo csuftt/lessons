@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · 结构化输出与约束解码：让 JSON 合同从"求来的"变"焊死的" | 2026-11-23</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0072</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0071-hallucination-guardrails.html">上一期：幻觉治理与 Guardrails</a> · <a href="https://www.bilibili.com/video/BV1wiy7zmEPx" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">AI 大模型应用 A 位 · AI 平台系列第 6 讲（结构化输出篇；0071 预告的 AI 线连 2 期第 2 期）</p>
+  <h1>结构化输出与约束解码：让 JSON 合同从"求来的"变"焊死的"</h1>
+  <p class="subtitle">Agent 的输出要喂给代码：工单要入库、参数要触发扩容、分类要进看板——下游是类型系统，上游是概率模型，中间这条缝就是事故多发地。提示词求来的 JSON 靠运气（复杂 schema 合规率不到 40%），JSON mode 管合法不管对形，真正的解法是把 schema 编译成文法、在采样层逐 token 屏蔽非法输出——<strong>约束解码让违规输出"生成不出来"，而不是"生成后打回"</strong>。2024-08 OpenAI Structured Outputs 上线 100% 合规，2025-11 Anthropic 跟进，vLLM 侧 XGrammar 把每 token 开销压到 40 微秒以内。但这一讲更要讲清三个"保证之外"：结构合法≠内容为真（幻觉治理是另一层）、schema 字段顺序能打断思维链（answer 前置于 reasoning 曾让 GPT-3.5 数学准确率从 76.6% 掉到 49.3%）、以及截断/拒答/首次编译延迟这些没人写进标题的坑。</p>
+  <div class="lesson-meta">
+    <span class="tag cat">🤖 AI 大模型应用</span>
+    <span class="tag-date">📅 2026-11-23 · 第 72 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：一条跑了三个月的抽取管道，一夜翻车</h2>
+
+  <h3>剧本：跨境电商的供应商发票抽取管道</h3>
+  <p>一家电商公司的财务中台有条 LLM 管道：供应商发票 PDF 进来，模型抽取字段（供应商/金额/币种/到期日/行项目）入库对接账期预警。系统提示词写得规规矩矩："请只输出 JSON，包含以下字段……"。前三个月平安无事，第四个月出了三种故障，都在凌晨批量任务里爆：<strong>某天模型心情好，JSON 外面包了一圈 Markdown 代码围栏，json.loads 集体抛异常，当夜 4 万条积压</strong>；另一天金额字段返回了字符串 <code>"12,502.30"</code>（千分位逗号），Python 类型检查炸了——解析合法，类型不对；最隐蔽的一类：<strong>schema 校验全过，SKU 却写错了</strong>，错误数据安静地流进了下游账期系统，两周后对账才被发现。团队复盘时的结论耐人寻味：三种故障对应三个层次——<strong>语法层（不是合法 JSON）、结构层（合法但不合 schema）、语义层（合规但内容错）</strong>，而他们的代码只防了第一种的一半。</p>
+
+  <h3>行业基线：这不是个例，是默认命运</h3>
+  <p>按业界口径：提示词求 JSON，合规率约 80~95%（复杂 schema 更差）；OpenAI 自己的评测里，老模型 gpt-4-0613 靠提示词跟随复杂 schema 的得分<strong>不到 40%</strong>——意味着每 14 次调用约有 1 次砸破解析器，而每一次失败都是一次"付费重试"：请求费付两遍，延迟翻倍，还得养一层"剥围栏、修尾逗号、再问一次"的胶水代码。生产管道里 8~15% 的失败率是什么概念？日调用十万次的系统每天要对账上万条脏数据。<strong>把"求模型输出 JSON"当成接口契约，就像把客套话当合同——模型心情、版本升级、schema 复杂度，任何一项波动都会撕毁它。</strong></p>
+
+  <div class="callout">
+    <span class="callout-title">一句话病灶</span>
+    <p><strong>下游代码需要的是合同，模型天生给的是散文。三级台阶（提示词 → JSON mode → 约束解码）本质是把保证从"社交层"逐步下沉到"采样层"——只有下沉到采样层，合规才是数学事实而不是统计运气；但采样层只能焊死形状，焊不死真值——语义正确永远是另一道工程。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：约束解码怎么把"求"变成"焊"</h2>
+
+  <h3>机制：schema 编译成文法，采样前屏蔽非法 token</h3>
+  <p>模型生成文本是逐 token 采样：每一步模型对整个词表给出概率分布，然后从中抽一个。约束解码（constrained decoding）的做法是：<strong>把你的 JSON Schema 先编译成上下文无关文法（CFG，一种描述"合法输出长什么样"的形式规则），推理引擎在每个 token 生成后查询文法状态，算出哪些后续 token 仍合法，把不合法 token 的概率直接置零</strong>——模型不是"被要求"输出合法 JSON，而是<strong>结构上不可能</strong>输出非法 JSON。这个思路 2023 年由开源库 Outlines 的论文趟平（有限状态机过词表的索引化方案是后来整个约束解码浪潮的地基），2024-08 OpenAI 以 Structured Outputs 产品化（自述受 Outlines、guidance、instructor 等开源项目启发），2025-11 Anthropic 跟进，如今 OpenAI/Anthropic/Google 三家 API 与 vLLM/SGLang/Ollama 等自托管栈全部内置。性能早已不是借口：XGrammar 引擎（CMC 研究，vLLM/SGLang/TensorRT-LLM 默认后端）每 token 开销 <strong>40 微秒以内</strong>，整个约束解码环节占推理总时长约 1~5%。</p>
+
+  <h3>三级保证台阶：每上一级，失败率掉一个量级</h3>
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>台阶</th><th>保证什么</th><th>失败量级</th><th>代价</th></tr></thead>
+    <tbody>
+      <tr><td><strong>提示词请求</strong></td><td>什么也不保证（社交契约）</td><td>合规 80~95%，复杂 schema &lt;40%</td><td>零基建；重试成本全部后置</td></tr>
+      <tr><td><strong>JSON mode</strong></td><td>合法 JSON（语法层）</td><td>不合 schema 约 8~15%</td><td>字段缺失/类型漂移仍靠后验</td></tr>
+      <tr><td><strong>约束解码（strict）</strong></td><td>严格贴合 schema（结构层）</td><td>≈0.1% 内（近零）</td><td>首次 schema 编译延迟；子集限制</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>关键认知：OpenAI 的评测里，不带约束的新模型（gpt-4o-2024-08-06）靠提示词已经能到 93%——"93% 看起来接近够用了"，但对一个日调用十万次的管道，93% 意味着每天 7000 次失败；加上约束解码后是 100% 与 93% 的差距，<strong>不是 7 个点的改善，是"重试预算"与"可测试性"两个类别的消失</strong>。还有一条常被忽略的软收益：提示词里那堆"只输出 JSON、不要解释、我是认真的"的防御性文案每轮都在计费，约束解码把这堆 token 从账单上删掉了。</p>
+
+  <h3>保证之外的三笔账（没人写进标题的部分）</h3>
+  <p><strong>账一：结构合法 ≠ 内容为真。</strong>schema 焊死的只是形状：<code>{"sku":"A17","quantity":2}</code> 合规，SKU 是编的照样合规。0068 讲过的 USPTO 调研口径里企业对第三方 AI 工具的信任本就稀薄，而约束解码给人"它很可靠"的错觉恰恰最危险——<strong>语义验证（数值范围、交叉校验、业务规则）必须继续留在编排层，与 0071 的出站验证是同一层纪律</strong>。约束解码还会带来一种新型失败：字段被文法逼着必须填时，模型会倾向编一个"看起来合理"的值而不是留空——歧义输入下这个行为更明显，所以"真正可选的字段要显式允许 null"是 schema 设计纪律。</p>
+  <p><strong>账二：字段顺序能打断思维链。</strong>《Let Me Speak Freely?》（arXiv:2408.02442）测出：把输出约束成 JSON 且 answer 字段排在 reasoning 之前，GPT-3.5 在 GSM8K 数学题上准确率从 76.6% 掉到 49.3%——模型被迫先交卷再想。后续因果推断研究（arXiv:2509.21791）修正了口径：把提示词与 schema 设计对齐后，48 个"模型×任务×格式"组合里 43 个没有显著损失，真正的元凶是"schema 让模型停止思考"的设计而非约束本身。工程结论直接可抄：<strong>推理型任务的 schema 把 reasoning（或 thinking）字段放在 answer 前面，或者干脆两段式——先自由推理再约束格式化；分类/抽取型任务反过来，约束本身就是降噪器（同论文里 JSON mode 让分类准确率不降反升）</strong>。</p>
+  <p><strong>账三：三种没人预告的失败模式。</strong>①<strong>截断</strong>：撞上 max_tokens，返回一个合法前缀但残缺的 JSON（stop_reason=max_tokens），解析照样炸——max_tokens 要按 schema 需要设而不是拉满，且解析前先查停止原因；②<strong>拒答</strong>：内容安全拒答可能返回 200 状态码带一个不合 schema 的 refusal 结构，token 照计费——把 refusal 当一等错误处理，别让解析器去硬啃；③<strong>首次编译延迟</strong>：新 schema 首次请求要先编译文法，OpenAI 口径典型 10 秒以内、复杂 schema 可到分钟级，之后走缓存（Anthropic 缓存 24 小时）——冷启动的慢是设计使然，压测时别拿首响延迟当稳态。</p>
+
+  <div class="card-tip">
+    <p>三家供应商的实现都是同一个数学内核（schema→文法→token 掩码），差别在工程边界：OpenAI 走 response_format+strict、要求 additionalProperties:false 且全字段 required；Anthropic 走 output_config.format，SDK 会把 min/max 这类约束从硬解码挪进字段描述（变回"礼貌请求"）；Gemini 的 responseSchema 对 minLength/maxLength 等"接受但忽略"。跨供应商的 schema 要按三家交集的"可移植子集"写，超出部分自己验。</p>
+  </div>
+</section>
+
+<!-- ================= 03 架构 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：四种姿势怎么选，schema 怎么设计</h2>
+
+  <h3>实现姿势选型：约束解码不是唯一答案，是默认答案</h3>
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>姿势</th><th>机制</th><th>什么时候选</th><th>代价/边界</th></tr></thead>
+    <tbody>
+      <tr><td><strong>API 原生 strict</strong></td><td>厂商侧约束解码</td><td>云 API 上的默认答案</td><td>schema 子集限制；厂商锁定</td></tr>
+      <tr><td><strong>推理引擎侧（vLLM/XGrammar）</strong></td><td>自托管栈内置，OpenAI 兼容参数</td><td>私有化部署（合规/成本）</td><td>自养栈；语法方言注意（Rust 风格正则）</td></tr>
+      <tr><td><strong>验证-重试（Instructor/Pydantic AI）</strong></td><td>Pydantic 校验失败带错误信息重试</td><td>跨厂商统一层；业务校验重（范围/正则/跨字段）</td><td>重试是付费的：3 次重试最坏 6 倍成本</td></tr>
+      <tr><td><strong>Outlines（可移植前端）</strong></td><td>一套 API 接本地/自托管/云</td><td>正则/CFG 级约束（SQL、非 JSON 格式）</td><td>引擎层已被 XGrammar 接管，定位是抽象层</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>选型的第一刀切在部署形态：云 API 直接开 strict（OpenAI <code>strict:true</code> / Anthropic <code>output_config.format</code>），一行参数白拿保证；私有化 vLLM 集群用 <code>structured_outputs</code> 参数（v0.12 起 guided_json 等旧参数已移除）。第二刀切在验证深度：<strong>厂商约束只保证"形状"，你的业务规则（金额 0~10 万、币种枚举、行项目金额加总等于合计）是 JSON Schema 表达不了的，这层给 Pydantic validator，配 Instructor 的重试机制——错误信息直接变成给模型的纠错提示，多数失败一次重试收敛</strong>。两刀切完，多数系统是"strict 管形状 + validator 管语义"的双层结构，正好与 0071 的五层防线上下衔接。</p>
+
+  <h3>schema 设计五条纪律（约束解码时代更重要，不是更不重要）</h3>
+  <p>没有约束时，坏 schema 的代价是解析失败（立刻暴露）；有约束后，坏 schema 的代价是<strong>合法地生成垃圾</strong>（延迟暴露）。五条纪律：</p>
+  <ol class="steps">
+    <li><strong>扁平优先，嵌套 ≤2 层：</strong>深嵌套拖慢文法编译、抬高小模型语义错误率，还让"重试时错误定位"变难——三层的领域结构考虑挪进应用逻辑；</li>
+    <li><strong>枚举用 enum，不靠 description：</strong>enum 在解码层物理限死取值空间（还顺带提升小模型准确率），description 是软约束；</li>
+    <li><strong>字段描述当提示词写：</strong>描述会随 schema 进入模型上下文，"ISO 8601 日期，未提及则 null，不要猜"这类写法直接降低幻觉填充率——与 0071 的"生日型事实默认不信模型记忆"同一条纪律；</li>
+    <li><strong>可选字段显式可空：</strong>写成 <code>type:["string","null"]</code>，给模型"不知道就说 null"的合法出口，否则文法会逼它编值；</li>
+    <li><strong>推理放前，结论放后：</strong>reasoning/thinking 字段置于 answer 之前（账二的教训），分类抽取型才用纯结论 schema。</li>
+  </ol>
+
+  <h3>成本账：结构化输出的隐性开销与省钱位</h3>
+  <p>两条隐性成本要进预算：<strong>① schema 本身的 token 开销</strong>——3 字段约 50 token，20 字段约 500，深嵌套可到 2000；Anthropic 侧挂工具还有 313~346 token 的系统注入（结构化输出会注入额外系统提示，也会轻微抬高输入）。日调用十万次的管道，这笔固定开销值得按字段抠。<strong>② 输出 token 比输入贵 5~6 倍</strong>（2026-04 口径：Opus $5/$25、GPT-5.4 $2.5/$15 每百万），所以省钱的刀挥向输出侧：键名短一点、枚举码代替句子、max_tokens 按 schema 需要设——"每个键每次响应都要重新生成一遍"，键名是最稳定的省 token 位。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三段能落地的骨架</h2>
+
+  <h3>实战一：发票抽取的 strict 模式调用（OpenAI 风格，Pydantic 单一真源）</h3>
+  <pre class="codeblock"><code># schema 用 Pydantic 定义：请求侧与解析侧同一份，杜绝两本账
+class Invoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")        # = additionalProperties:false
+    vendor: str = Field(description="供应商全称，原文精确转录")
+    currency: Literal["CNY","USD","EUR"] = Field(description="币种，无法判断填 null")
+    # ... total: float | None = Field(description="价税合计，未标注则 null，不要估算")
+    due_date: str | None = Field(description="ISO 8601 到期日，未提及填 null")
+
+resp = client.chat.completions.create(
+    model="gpt-4o-2024-08-06", messages=build_msgs(pdf_text),
+    response_format={"type":"json_schema","strict":True,
+                     "json_schema":{"name":"invoice","schema":Invoice.model_json_schema()}})
+if resp.choices[0].finish_reason != "stop":      # 截断/拒答先于解析处理
+    raise TruncatedOutput(resp.choices[0].finish_reason)
+inv = Invoice.model_validate_json(resp.choices[0].message.content)  # 必然成功</code></pre>
+  <p>三个细节值回票价：<code>extra="forbid"</code> 对齐 strict 模式的硬性要求；finish_reason 先查再解析（截断的残缺 JSON 是最阴的坑）；Pydantic 模型作为唯一真源，请求的 schema 与出站的校验永不漂移。私有化栈上同一个 schema 换成 vLLM 的 <code>extra_body={"structured_outputs":{"json": schema}}</code> 即可，其余代码不动。</p>
+
+  <h3>实战二：语义校验层——约束解码管不到的那部分</h3>
+  <pre class="codeblock"><code>class Invoice(BaseModel):
+    # ... 字段同上
+    @model_validator(mode="after")
+    def business_rules(self):                    # 跨字段业务规则，schema 表达不了
+        if self.total is not None and not (0 &lt; self.total &lt;= 10_000_000):
+            raise ValueError("total 超出业务区间，疑似抽取错误")
+        if self.items and self.total:
+            if abs(sum(i.line_total for i in self.items) - self.total) &gt; 0.05:
+                raise ValueError("行项目加总与合计不符")   # 错误信息=给模型的纠错提示
+        return self
+
+inv = instructor_client.messages.create(
+    response_model=Invoice, max_retries=2, messages=build_msgs(pdf_text))</code></pre>
+  <p>Instructor 的价值就在这个组合里：约束解码把语法/结构失败压到零后，剩下的失败全是语义级——范围越界、加总不符、格式非法的日期，这些 validator 的报错文本会作为上下文回传给模型重试。<strong>重试是付费的（一次全量调用），所以 max_retries 要设上限、重试率要进监控指标——重试率升高是 schema 设计或输入质量劣化的领先指标，不是"正常损耗"。</strong></p>
+
+  <h3>实战三：解析容错三段流水线（存量系统的降级改造）</h3>
+  <p>存量系统不可能一夜全切 strict（老模型不支持、厂商混合、遗留 schema 超出子集），出站侧按三级流水线设计：<strong>第一级剥壳</strong>——只剥一层 Markdown 围栏的规则可以接受（但要统计触发率，触发率升高说明该迁移了）；<strong>第二级结构校验</strong>——json.loads 之后跑 schema 校验器，失败按"语法/结构/语义"分桶报错，别用一个 invalid_json 把三种故障混在一起（重试策略完全不同：语法错重试有用，语义错重试是烧钱）；<strong>第三级语义验证</strong>——业务规则与 0071 的出站验证衔接。<strong>禁止在全文本里搜第一对花括号</strong>——抓到的可能是模型引用的示例而不是答案；流式场景要在终止事件后对完整候选做解析，每个 chunk 到达就试着 parse 会把正常的半截 JSON 误判成错误。</p>
+
+  <div class="note">
+    <p><strong>容量与边界两笔账：</strong>延迟账——约束解码本身近零（每 token 40μs 级），真正会咬人的是首次 schema 编译（秒级到分钟级，压测口径要区分冷热）与重试链路（每次重试一次全量调用，最坏 max_retries+1 倍）；边界账——"结构合法≠内容为真"要在团队里形成口头禅，约束解码上线后语义错误的<strong>发现成本反而变高</strong>了（没有解析报错当免费哨兵），账期系统那种两周后对账才发现的 SKU 错误，只能靠语义校验层与抽样人审兜住。</p>
+  </div>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>三级台阶的本质是把契约从社交层下沉到采样层：</strong>提示词求 JSON（80~95% 运气）→ JSON mode（合法不合形，8~15% 失败）→ 约束解码（schema 编译成文法、非法 token 采样前置零，≈100% 数学保证）。93% 与 100% 的差距不是 7 个点，是"重试预算"与"不可测试"两个类别的消失。</li>
+    <li><strong>结构合法 ≠ 内容为真：</strong>约束解码焊死形状，焊不死真值；schema 必填字段逼着模型编值的倾向，靠"可选字段显式可空+描述里写不要猜"压制。语义验证（范围/交叉/业务规则）永远留在编排层，与 0071 出站验证同层。</li>
+    <li><strong>字段顺序是推理性能的一部分：</strong>answer 前置于 reasoning 曾让 GPT-3.5 数学准确率 76.6%→49.3%；因果修正后的结论：真正的元凶是"schema 让模型停止思考"。推理型任务 reasoning 字段放前或两段式，分类抽取型才用纯结论 schema。</li>
+    <li><strong>三种没人预告的失败：</strong>截断（残缺 JSON 合法前缀，先查 finish_reason）、拒答（200 状态码带 refusal 结构，token 照计费）、首次 schema 编译延迟（秒到分钟级，冷热压测分开）。三者都不是约束解码的 bug，是它的边界。</li>
+    <li><strong>姿势选型两刀切：</strong>部署形态（云 API 开 strict / 私有化 vLLM structured_outputs）+ 验证深度（形状给厂商，语义给 Pydantic validator+Instructor 重试）。重试率进监控——它是 schema 设计劣化的领先指标。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：存量提示词管道升级约束解码，怎么切最稳？错误率上升的投诉你拿什么顶回去？</summary>
+    <div class="details-body">
+      <p>背景：你就是 01 节那家电商公司的架构师。发票抽取管道日调用 10 万次，跑在提示词方案上（当月失败率 11%），团队决定迁移到约束解码。管道同时混合三种模型：云 API 新模型（支持 strict）、云 API 老模型（走量便宜，不支持 strict）、私有化 vLLM 集群（新业务逐步迁入）。三问：<strong>① 迁移怎么分期切，每期的验收口径是什么？② 切完约束解码后，业务方发现"解析失败消失了但错误数据变多了"，错误率反而上升的投诉怎么回应、怎么治？③ 老模型走量通道怎么处理——也迁，还是留在验证-重试姿势上？判据是什么？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 三期走"先管道后源头"，验收口径逐期收紧：</strong>第一期做出站侧三级容错流水线（剥壳统计/分桶校验/语义验证）不动调用侧——这一期就把"语法/结构/语义"三种故障分开计量，你第一次拿到"11% 里语法占多少、结构占多少、语义占多少"的真实分布，这是后续所有决策的数据底座（没有它，迁移收益全靠拍脑袋）；验收=故障分桶上线、剥围栏触发率有基线。第二期把云 API 新模型通道切 strict+Pydantic 单一真源，老模型通道保持原样做对照——双通道并行两周，验收=新通道结构失败率&lt;0.1%、语义错误率不高于老通道（约束解码不该把语义错误推高，若推高说明 schema 设计在逼模型编值，回去改 schema：可空字段、描述纪律）；这一期同时把"解析失败告警"换成"重试率+语义校验失败率"两组新指标。第三期私有化 vLLM 通道用 structured_outputs 参数接入同一套 Pydantic schema，并把存量 20 字段深嵌套 schema 重构到 ≤2 层——重构后再切，别让老 schema 的设计债原样进新世界；验收=三通道 schema 同源、冷启动编译延迟进容量文档、语义抽样人审跑起来。<strong>不跳过第一期的原因：没有故障分桶，你无法证明迁移收益，也无法在第二期发现"结构失败消失但语义失败上升"的置换效应。</strong></p>
+      <p><strong>② 这个投诉大概率是真的，且是预期内的置换效应，回应框架是"把错误从延迟爆炸改成可控拦截"：</strong>迁移前 11% 的失败里，相当一部分在解析层就炸了——它们是"免费的哨兵"：坏数据进不了库，代价是当夜积压与 oncall；迁移后这些样本不再炸解析，改以"合法但错误"的形态流到语义层，如果语义校验层没建或覆盖不全，它们就真的进了下游。所以治法不是辩解而是补层：第一期建的语义校验（金额区间/加总相符/币种枚举/日期格式）本来就该在第二期同步加固——约束解码迁移从来不是"换开关"，是"把防线从语法层搬到语义层"；同时把语义校验失败样本回流成评测集与 schema 描述的改进输入（错误信息里"疑似抽取错误"的样本是最好的 few-shot 素材）。给业务方看的对账口径：迁移前"失败率 11%+错误数据无哨兵"，迁移后"结构失败≈0+语义拦截率 x%+漏网率（抽样人审）y%"——<strong>错误的总量没有变多，变多的是"被抓住的错误"，这是观测能力的提升不是质量下降</strong>；只有 y（漏网）持续大于零且无收敛趋势才需要升级手段（提高抽样密度、上 NLI 级校验）。</p>
+      <p><strong>③ 老模型通道的判据是"重试成本对比"，不是"新技术崇拜"：</strong>算两笔账再决定。账一（留在验证-重试）：老模型便宜，假设单次成本是新模型的 1/5，结构失败率 10%，平均重试 1.3 次收敛——有效成本≈1.3×老模型价，若仍显著低于新模型单价，走量通道留在 Instructor 式验证-重试上完全理性，重试的延迟由批处理场景吸收（凌晨批任务不在乎 2 倍延迟）。账二（迁移的隐性收益）：strict 把重试预算、失败对账人力、防御性提示词 token（那坨"只输出 JSON 不要解释"每轮计费）全删了——当日调用量涨一个量级时这些边际收益会翻倍。判据合成一句话：<strong>实时链路（延迟敏感、单次贵）优先吃约束解码的确定性；批处理走量链路用"重试后有效成本"与"新模型单价"比价，谁便宜走谁</strong>。还要留一个触发器：厂商老模型下线通知到达之日，就是该通道强制迁移之时——把它写进通道的运维文档，而不是等爆炸那天临时决策。</p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://platform.openai.com/docs/guides/structured-outputs" target="_blank" rel="noopener">OpenAI 官方文档《Structured Outputs》</a>——约束解码机制、strict 模式 schema 子集、100% 合规口径与首次编译延迟的一手出处（RESOURCES.md AI 段）。</p>
+    <p>延伸：Outlines 论文与文档（约束解码开源源头·dottxt）、XGrammar（MLC 研究·vLLM 默认后端）、《Let Me Speak Freely?》（arXiv:2408.02442·格式税原始测量）、因果推断修正（arXiv:2509.21791）、Anthropic Structured Outputs 文档、vLLM Structured Outputs 文档、Instructor/Pydantic AI 文档、<a href="0027-function-calling.html">0027 Function Calling</a>（工具参数侧的 schema 合同·strict 三行提及的展开）、<a href="0071-hallucination-guardrails.html">0071 幻觉治理</a>（语义验证层与本期结构层互补）、<a href="0060-model-routing-token-cost-governance.html">0060 多模型路由</a>（老模型走量通道的成本比价框架）、<a href="0025-rag-retrieval-augmented-generation.html">0025 RAG</a>（抽取上游的检索质量）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0071-hallucination-guardrails.html">← 上一期：幻觉治理与 Guardrails</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 72 期 · AI 大模型应用系列 · 下期回十类技术栈循环</p>
+  <p>🤖 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
