@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · Kubernetes 排障实战：从 CrashLoopBackOff 到根因的方法论 | 2026-11-30</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0074</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0073-k8s-operator-pattern.html">上一期：Kubernetes Operator 模式</a> · <a href="https://www.bilibili.com/video/BV1ot1mztEKz" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">KUBERNETES · Kubernetes 系列第 8 讲（排障实战篇；0073 预告的 K8s 连 2 期第 2 期，K8s 线这一轮告一段落回十类循环）</p>
+  <h1>Kubernetes 排障实战：从 CrashLoopBackOff 到根因的方法论</h1>
+  <p class="subtitle">K8s 线讲了七期"怎么把系统搭对"，这一讲补最后一块拼图：出事了怎么查。CrashLoopBackOff、OOMKilled、ImagePullBackOff、Pod 起了却不接流量——这些状态码不是故障本身，是 K8s 在替你把故障<strong>分类</strong>。真实的痛点从来不是"不知道命令"，是站在告警风暴里不知道下一条该敲哪条命令、先修什么后查什么。<strong>本期把散落的排障知识收敛成一套分层方法论：表象（Pod 状态/退出码/事件）→ 机制（kubelet 的退避与探针纪律）→ 根因（配置变更、资源、镜像、网络四大家族）</strong>，再用一个真实事故开场——2020 年 GitHub 一次 4 小时 25 分钟的故障里，OOM、镜像拉取策略、DNS 维护三个"各自无害"的因素串成了一场级联雪崩。</p>
+  <div class="lesson-meta">
+    <span class="tag cat">☸️ Kubernetes</span>
+    <span class="tag-date">📅 2026-11-30 · 第 74 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：一次告警风暴里的 40 分钟</h2>
+
+  <h3>剧本：电商支付链路的周五下午</h3>
+  <p>周五 14:00，支付服务的可用性告警炸了。值班工程师打开监控：三个可用区里 Pod 状态参差不齐——AZ1 的 Pod 成排 CrashLoopBackOff、AZ2 的 Pod Running 但 READY 永远是 0/1、AZ3 一批 Pod 卡在 ContainerCreating。第一步干什么？他在告警群里问"谁改了东西"，五分钟没人回——后来知道，答案确实存在：一个 ConfigMap 十分钟前被改了，但发布记录埋在 CI 的第 387 条流水日志里。<strong>告警风暴里最贵的东西是"下一条该敲什么命令"的判断力。</strong>这次事故 MTTR 里最大的浪费不是查错方向，是三个工程师并行查了三条路：一个盯应用日志、一个盯节点资源、一个盯网络——而真正的定位路径只需要四条命令，先问"变没变"，再看状态码分层，整条链路 15 分钟就能收敛。</p>
+
+  <h3>真实复盘：GitHub 2020-07-13，三个无害因素串成的雪崩</h3>
+  <p>GitHub 2020 年 7 月那次 4 小时 25 分钟的生产事故，是"排障顺序错误"的教科书案例：生产 Pod 因为<strong>一个容器超出内存限制被 OOM 杀掉</strong>（第一因）；重启时因为 <strong>imagePullPolicy 配成了 Always</strong>，每次重启都要重新拉镜像（第二因，放大器）；而此时一次<strong>例行的 DNS 维护刚做完</strong>，集群解析不了镜像仓库域名，拉镜像失败，Pod 起不来（第三因，触发器）。容量掉下去之后，修复动作本身（重新部署）继续向其他集群要镜像，把故障<strong>传播</strong>得更快。真正解锁的时刻是工程师用<strong>节点上缓存了 DNS 记录的进程</strong>去拉镜像——绕过了那个"看不见的依赖"。这起事故的排障教训值得抄在墙上：<strong>级联故障里你看到的第一个症状，几乎从来不是根因；而"重启能解决"的幻觉，恰恰会传播故障。</strong></p>
+
+  <div class="callout">
+    <span class="callout-title">一句话定位</span>
+    <p><strong>K8s 排障不是背命令，是把症状翻译成"控制平面在哪一层、被谁改了什么"的能力。Pod 的状态码是 kubelet 替你做好的第一层分类——先读懂分类，再进容器看日志；先问"变没变"，再问"坏在哪"。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：kubelet 已经替你分好类了</h2>
+
+  <h3>Pod 状态机：每个状态都在告诉你"查哪一层"</h3>
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>状态</th><th>含义（kubelet 想说什么）</th><th>第一动作</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Pending</strong></td><td>调度器找不到能放它的节点：资源不够 / 污点不容忍 / PVC 未绑定</td><td><code>describe</code> 看 Events 里的 FailedScheduling 原文</td></tr>
+      <tr><td><strong>ContainerCreating</strong></td><td>节点分到了，起不来：拉镜像失败 / 挂卷失败 / CNI 分配 IP 失败</td><td>Events 里找 <code>FailedMount</code> / <code>ErrImagePull</code></td></tr>
+      <tr><td><strong>CrashLoopBackOff</strong></td><td>容器启动过、退出了，kubelet 在指数退避重启</td><td><code>logs --previous</code> + 退出码（这是应用层故障）</td></tr>
+      <tr><td><strong>Running 0/1</strong></td><td>进程活着但没过就绪探针：不接流量</td><td>看 Readiness 失败原因 + 端点列表有没有它</td></tr>
+      <tr><td><strong>ImagePullBackOff</strong></td><td>镜像拉不下来：tag 错 / 凭据错 / 仓库不可达</td><td>Events 里分 not found / unauthorized / no such host</td></tr>
+      <tr><td><strong>Evicted</strong></td><td>节点资源压力下被驱逐：磁盘 / 内存</td><td><code>describe node</code> 看驱逐原因，别重建 YAML 了事</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>这张表的本质：<strong>状态码 = kubelet 做好的第一层故障分类</strong>。Pending 卡在"调度层"，ContainerCreating 卡在"节点层"，CrashLoopBackOff 已经进到"应用层"——前两类看 Events，最后一类看容器日志和退出码。<strong>跳层排查是最大的时间浪费</strong>：Pod 还在 Pending 就去翻应用日志，查的是一个根本没跑起来的进程。</p>
+
+  <h3>CrashLoopBackOff 的退避机制：为什么它不是故障而是"节流阀"</h3>
+  <p>CrashLoopBackOff 本身是保护机制：容器反复失败时，kubelet 按<strong>指数退避</strong>重启——10 秒起、每次翻倍（10→20→40→80 秒），封顶 5 分钟。这个设计防的是"无脑重启拖垮节点"。对排障者它有两个直接影响：<strong>① 你 <code>kubectl logs</code> 的时候容器可能正处于"等下一次重启"的间隙，拿不到日志</strong>——所以要加 <code>--previous</code> 拿上一轮死掉的容器日志；<strong>② 退避意味着故障恢复后不会立即重启</strong>——K8s 1.28 起还有个新坑：退避计数要容器<strong>稳定运行超过 10 分钟</strong>才清零，修好配置的 Pod 可能还要等最长 5 分钟才回来，别在窗口里重复操作把它吓回去。</p>
+
+  <h3>退出码：容器临死前留给你的最后一条线索</h3>
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>退出码</th><th>含义</th><th>排障动作</th></tr></thead>
+    <tbody>
+      <tr><td><strong>0</strong></td><td>正常退出（但被 Always 策略重启）</td><td>查应用为什么"完成后就退出"——该改成长驻进程</td></tr>
+      <tr><td><strong>1</strong></td><td>应用错误：配置缺失、依赖连不上、启动失败</td><td><code>logs --previous</code> 看堆栈第一行</td></tr>
+      <tr><td><strong>137</strong></td><td>128 + SIGKILL(9)：被强杀</td><td>先分家：<code>describe</code> 看 Reason 是 <strong>OOMKilled</strong> 还是 liveness 失败</td></tr>
+      <tr><td><strong>139</strong></td><td>段错误（native crash）</td><td>查核心转储与依赖库版本</td></tr>
+      <tr><td><strong>126/127</strong></td><td>命令不可执行 / 不存在</td><td>查 ENTRYPOINT 与镜像——最经典的"换镜像丢了入口脚本"</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>最值得展开的是 <strong>137 的二义性</strong>：同样的退出码，<strong>OOMKilled</strong>（Reason 字段）指向内存 limit 太低或泄漏；**liveness 失败**（Events 里有 "Liveness probe failed" + "Killing container"）指向探针配置——两个方向的修法完全相反，一个调 resources，一个调 probe。只看退出码不看 Reason，就是拿着半张地图找路。这里接 0044 讲过的探针纪律：liveness 查依赖会把"下游抖动"放大成"集体重启"；启动 45 秒的应用配 10 秒 initialDelay，就是亲手把它推进 CrashLoopBackOff——正确姿势是 startupProbe 兜住慢启动（比如 5 秒 × 60 次 = 300 秒容忍窗口），liveness 只管死锁。</p>
+
+  <div class="card-tip">
+    <p>排障的<strong>第一动作永远是"变没变"</strong>：Komodor 2025 企业版报告分析数千个生产集群，<strong>79% 的事故源自近期系统变更</strong>——先查 git log / CI 流水 / 谁动了 ConfigMap，往往比逐层排查快得多；而日志、事件、资源三类证据里，Events 原文（"FailedScheduling: 3 Insufficient memory"这种）是唯一<strong>自带答案</strong>的。MTTD（平均发现时间）高影响故障约 40 分钟的行业中位数，一半耗在"没先问变没变"上。</p>
+  </div>
+</section>
+
+<!-- ================= 03 架构 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：分层排查路径与工具的摆放位置</h2>
+
+  <h3>四层排查路径：从上往下问，别跳层</h3>
+  <div class="diagram" style="margin:1.2rem 0;">
+  <svg viewBox="0 0 760 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="四层排查路径">
+    <defs>
+      <marker id="arr74" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+    </defs>
+    <style>
+      .bx{fill:#f8fafc;stroke:#94a3b8;stroke-width:1.4}
+      .b1{fill:#eef2ff;stroke:#6366f1;stroke-width:2}
+      .b2{fill:#fff7ed;stroke:#f59e0b;stroke-width:1.8}
+      .lb{font:600 14px sans-serif;fill:#1e293b;text-anchor:middle}
+      .ls{font:11px sans-serif;fill:#475569;text-anchor:middle}
+      .ln{stroke:#64748b;stroke-width:1.8;fill:none;marker-end:url(#arr74)}
+    </style>
+    <rect class="b1" x="130" y="8" width="500" height="58" rx="12"/>
+    <text class="lb" x="380" y="32" style="fill:#4338ca">第 0 问：最近 10 分钟变没变？</text>
+    <text class="ls" x="380" y="52">git log · CI 流水 · ConfigMap/Secret 变更审计 · 79% 的事故来自变更</text>
+    <rect class="bx" x="130" y="86" width="500" height="58" rx="12"/>
+    <text class="lb" x="380" y="110">① 状态分类层：Pod 卡在哪个状态？</text>
+    <text class="ls" x="380" y="130">get pods → describe events → 状态对应 02 节表格的"第一动作"</text>
+    <rect class="bx" x="130" y="164" width="500" height="58" rx="12"/>
+    <text class="lb" x="380" y="188">② 证据采集层：退出码 / 上一轮日志 / Reason</text>
+    <text class="ls" x="380" y="208">logs --previous · jsonpath lastState · describe 的 Last State 段</text>
+    <rect class="b2" x="130" y="242" width="500" height="50" rx="12"/>
+    <text class="lb" x="380" y="264" style="fill:#b45309">③ 根因修复层：配置/资源/镜像/网络 四选一</text>
+    <line class="ln" x1="380" y1="66" x2="380" y2="84"/>
+    <line class="ln" x1="380" y1="144" x2="380" y2="162"/>
+    <line class="ln" x1="380" y1="222" x2="380" y2="240"/>
+    <text class="ls" x="665" y="60" style="fill:#475569">先止血：</text>
+    <text class="ls" x="665" y="78" style="fill:#475569">rollout undo</text>
+    <text class="ls" x="665" y="96" style="fill:#475569">在查明前</text>
+  </svg>
+  </div>
+  <p>路径设计的关键取舍是<strong>"第 0 问"置顶</strong>：不是因为变更一定是根因，而是因为它的验证成本最低（看一眼发布记录）而命中率最高（79%）。之后才是逐层下钻：状态 → 证据 → 根因。另一个纪律是<strong>先止血后定位</strong>：<code>rollout undo</code> 回滚是分钟级动作，等止血完成再慢慢找根因——但要在告警系统里留个"回滚 ≠ 解决"的标记，否则下个月同一场事故会再来一次。这与 0050 容灾讲的 RTO 优先于 RCA 是同一条纪律。</p>
+
+  <h3>疑难杂症的特诊通道：网络问题与 distroless 容器</h3>
+  <p>80% 的排障止步于前两层，剩下 20% 的疑难杂症集中在两类。**网络类**："服务连不上"的第一嫌疑人是 DNS 而不是防火墙——K8s 给每个 Pod 注入的 <code>resolv.conf</code> 里 <strong>ndots:5</strong> 会把外部域名（如 api.weixin.qq.com，只有 2 个点）先拼上三段集群内部 search 域各查一遍 NXDOMAIN，一次解析放大成 4~6 次 UDP 查询；高并发下内核 conntrack 表项竞争丢包，一次丢包就是 glibc 默认的<strong>5 秒超时</strong>——"偶发 5 秒卡顿"几乎就是 DNS 丢包的指纹。验证：<code>dig +search 域名</code> 数查询次数；根治：NodeLocal DNSCache（每节点本地缓存，社区实测中心 CoreDNS QPS 降 96%、5 秒长尾绝迹）。**Distroless 容器**（0070 讲过的最小镜像）：没有 shell，<code>kubectl exec</code> 进去一片空白——这正是 <code>kubectl debug</code> 临时容器的主场：往运行中的 Pod 里注入一个带工具箱的临时容器，共享目标容器的进程与网络命名空间，<code>ps</code>、<code>tcpdump</code>、<code>dig</code> 全套体检不重启、不改动原 Pod。</p>
+
+  <div class="note">
+    <p><strong>工具摆放位置三笔账：</strong>①<strong>巡检位</strong>——k9s（终端 UI，键盘驱动看 Pod/日志/exec）和 stern（多 Pod 正则实时聚合日志）放在"日常巡检"，排障时提升的是视野速度不是判断力；②<strong>取证位</strong>——<code>kubectl debug</code>（临时容器/节点诊断 Pod）与 <code>port-forward</code> 放在"证据采集"，进不去的容器、看不到的网络它来开路；③<strong>沉淀位</strong>——所有排障结论最终要沉淀成 Golden Signal 告警（退出码 137 告警、探针失败率告警、ndots/DNS P99 告警），不然同一类故障每个季度都要重新天才一次。工具永远替代不了 02 节那张状态表——<strong>先有分类学，再有工具箱。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：一条龙排查脚本</h2>
+
+  <h3>实战一：CrashLoopBackOff 的标准四步（含证据提取）</h3>
+  <div class="codeblock">
+  <pre><code># 1. 状态+重启次数排序,找到重灾区
+kubectl get pods -A --sort-by='.status.containerStatuses[0].restartCount' | tail -20
+
+# 2. 描述:Events 是自带答案的证据(退出码/探针失败/OOM 全在这)
+kubectl describe pod -n prod pay-svc-7f9c8d6b5-x2klm | \
+  grep -A8 "Last State\|Events"
+
+# 3. 上一轮容器的死因(当前容器可能在退避间隙,没日志)
+kubectl logs -n prod pay-svc-7f9c8d6b5-x2klm --previous --tail=50
+
+# 4. 机器可读的三件套:Reason/退出码/OOM 标志
+kubectl get pod -n prod pay-svc-7f9c8d6b5-x2klm -o jsonpath=\
+'{.status.containerStatuses[0].lastState.terminated}{"\n"}'
+# → {"exitCode":137,"reason":"OOMKilled",...}  调 resources
+# → {"exitCode":1,...}+Events 无 "Killing container"  看日志第一行</code></pre>
+  </div>
+  <p class="code-note">第 4 步是很多人不知道的一步：<strong>137 + OOMKilled 与 137 + 探针被杀，修法完全相反</strong>——jsonpath 一次把 Reason 拿全，比人眼扫 describe 的输出稳。这套四步对应 02 节表格里的 CrashLoopBackOff 行，整个流程应该在 3 分钟内走完；超过 3 分钟还没方向，回头检查是不是跳层了（比如应用日志翻不到，因为容器根本没跑起来过——该去看 Events）。</p>
+
+  <h3>实战二：滚动发布卡死——就绪探针与"变更优先"的组合拳</h3>
+  <div class="codeblock">
+  <pre><code># 新 Pod Ready 0/1,rollout 卡住:先看是不是探针误判
+kubectl get pods -n prod -w | grep -v "1/1"
+kubectl describe pod -n prod pay-svc-84d7f9b6c3-pqrs7 | grep -B2 -A6 "Readiness"
+
+# 常见三因:探针端口写成 Service 端口(应写容器端口)/
+#          健康路径 404(框架没注册)/探针里塞了外部依赖检查
+# 止血优先,回滚是分钟级:
+kubectl rollout undo deployment/pay-svc -n prod
+
+# 回滚后再查变更:
+kubectl rollout history deployment/pay-svc -n prod | tail -5</code></pre>
+  </div>
+  <p class="code-note">这一段的纪律是<strong>"先止血后定位"的顺序不能反</strong>：Ready 0/1 会持续摘流量，每多卡一分钟就多一分钟的单副本风险。注意探针的三个高频误配——端口写错（探针走容器内网卡，必须填容器监听端口）、路径 404、依赖检查过严（readiness 检查了数据库，下游一抖全集群不 Ready，滚动发布直接卡死）。探针纪律的完整版在 0044，这里只补排障视角：<strong>Events 里 "Readiness probe failed" 的 Message 自带失败原因</strong>（超时/状态码/连接拒绝），先读原文再动手。</p>
+
+  <h3>实战三：进不去的容器与看不见的网络（kubectl debug 两板斧）</h3>
+  <div class="codeblock">
+  <pre><code># 板斧一:distroless 容器没 shell,注入临时容器(不重启原 Pod)
+kubectl debug -it pay-svc-7f9c8d6b5-x2klm -n prod \
+  --image=nicolaka/netshoot --target=pay-svc -- sh
+# 进去后:ps aux 看目标进程 / dig +search api.partner.com 验证 ndots 放大
+#        tcpdump -i any port 53 -c 20 抓 DNS 查询,数一次解析发了几包
+
+# 板斧二:节点级排障,kubelet/容器运行时/宿主机文件系统
+kubectl debug node/worker-3 -it --image=busybox
+# 宿主文件系统挂载在 /host:看 kubelet 日志、/var/lib/docker 磁盘水位
+# 顺带一条:节点诊断 Pod 退出后记得清理,别留孤儿</code></pre>
+  </div>
+  <p class="code-note"><code>--target</code> 参数让临时容器共享目标容器的进程命名空间（能 <code>ps</code> 看到对方进程、经 <code>/proc/&lt;pid&gt;/root</code> 读对方文件系统）；网络命名空间天然共享（同一 Pod）。这是 0070"最小镜像删了 shell 攻击者无工具"的安全红利在排障侧的代价——而 kubectl debug 把代价还回去了。dig +search 数包是验证 ndots:5 放大效应最快的一手：<strong>正常一次解析 1 个包，被 ndots 放大后 4~6 个包</strong>，配合 tcpdump 的 port 53 计数，两分钟给"偶发 5 秒卡顿"定性。</p>
+
+  <div class="note">
+    <p><strong>三笔隐性成本账：</strong>①<strong>时间账</strong>——行业 MTTR 中位数 50+ 分钟里，约一半是"没先问变没变"和"跳层排查"耗掉的；这套四层路径的实践意义就是把 CrashLoopBackOff 类故障的定位压进 15 分钟；②<strong>重复账</strong>——同一根因第二次发生时，上一次的排障结论如果没沉淀成告警（退出码 137 专项告警 / ndots DNS P99 告警），等于每个季度重新天才一次；③<strong>认知账</strong>——GitHub 那场 4 小时 25 分钟事故的终极教训：<strong>级联故障里，修复动作本身也是变更</strong>（重新部署继续要镜像 = 继续踩 DNS 坑）——止血方案发出前，先问一句"这个动作依赖什么，那个依赖现在健康吗"。</p>
+  </div>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>Pod 状态码是 kubelet 替你做好的第一层故障分类：</strong>Pending=调度层、ContainerCreating=节点层、CrashLoopBackOff=应用层、Running 0/1=就绪探针层——先按状态选对层再动手，跳层排查是最大的时间浪费。</li>
+    <li><strong>第 0 问永远是"变没变"：</strong>79% 的生产事故源自近期变更（Komodor 2025 口径）——先查 git log/CI/ConfigMap 审计，命中率最高、成本最低；MTTD 中位数 40 分钟里约一半耗在没先问这句。</li>
+    <li><strong>退出码 137 有二义性，Reason 字段才是分岔口：</strong>OOMKilled 调 resources，liveness 失败调探针——jsonpath 取 lastState.terminated 一次拿全证据，<code>logs --previous</code> 拿退避间隙里上一轮容器的死因。</li>
+    <li><strong>CrashLoopBackOff 是节流阀不是故障本身：</strong>10 秒起指数翻倍封顶 5 分钟、稳定运行 10 分钟才清零退避计数——修好配置后最长等 5 分钟，别在窗口里重复操作。</li>
+    <li><strong>疑难杂症两条特诊通道：</strong>"偶发 5 秒卡顿"先查 DNS（ndots:5 放大 + conntrack 丢包是指纹，NodeLocal DNSCache 根治）；distroless 容器进不去用 kubectl debug 注入临时容器——不重启、不改原 Pod、全套工具箱。</li>
+    <li><strong>级联故障里修复动作也是变更：</strong>GitHub 2020 事故的教训——OOM（第一因）× imagePullPolicy:Always（放大器）× DNS 维护（触发器）三因级联，重新部署继续要镜像 = 继续传播故障；止血动作发出前先验证它的依赖。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：支付链路 P0 告警风暴：三个可用区三种症状、根因一个 ConfigMap——怎么用 15 分钟收敛？这套方法论怎么沉淀成体系？</summary>
+    <div class="details-body">
+      <p>背景：回到 01 节那个周五下午。支付服务跨三个可用区，AZ1 成排 CrashLoopBackOff、AZ2 Running 但 READY 0/1、AZ3 卡在 ContainerCreating；值班的是入职半年的工程师，你是电话里的第二双眼睛。老板每 10 分钟要一次"什么情况"。三问：<strong>① 三个区三种症状，你的排查路径怎么排序？15 分钟收敛的底气来自哪几条命令？② 事后复盘发现根因是一个 10 分钟前被改的 ConfigMap（发布记录埋在 CI 第 387 条日志）——组织层面怎么让"变没变"这个第 0 问从"群里喊一嗓子"变成 30 秒自助查询？③ 这套方法论怎么沉淀，才能让下一个入职半年的工程师不再需要打电话？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 排查路径：三种症状先合并成一个假设，再分层验证。</strong>三种状态看着吓人，但对 02 节那张状态表做一次"交集运算"：AZ1 的 CrashLoopBackOff 是应用层证据（退出码+上轮日志）、AZ2 的 0/1 是探针层证据、AZ3 的 ContainerCreating 是节点层证据——三层同时出问题且只在支付服务上，<strong>最可能的单因解释是"一次影响多实例的变更"</strong>（ConfigMap 挂载会让旧实例行为漂移、新实例起不来；也解释了为什么三个区症状不同：各区实例处于滚动发布的不同阶段）。所以路径是：第 0 问（问变更，30 秒）→ 状态分类（get pods 全景，30 秒）→ 证据采集（AZ1 抽一个 Pod 走实战一四步，3 分钟）→ 定位 ConfigMap。15 分钟的底气来自：<code>kubectl get pods --sort-by=restartCount</code>、<code>describe</code> 看 Events/Last State、<code>logs --previous</code>、jsonpath 取 terminated 三件套，外加一条 <code>rollout undo</code> 先止血——回滚比定位更急，因为 Ready 0/1 在持续摘流量。如果第 0 问问不出来（没人认领变更），退路是查 ConfigMap/Secret 的 resourceVersion 变更时间（<code>kubectl get cm -o yaml | grep resourceVersion</code> 对照审计日志），比逐层翻应用日志快得多。</p>
+      <p><strong>② "变没变"从喊话变自助：变更元数据平面。</strong>根因是 ConfigMap 但排障时看不见，问题不在 K8s——K8s 的事件与审计日志其实记录了一切（Events 里有 "successfully rolled out"，审计 API 里有 resourceVersion 变更与操作者身份），断的是"告警 → 变更记录"这条连线。三个工程动作把它接上：<strong>第一，告警注脚</strong>——告警触发时自动拉取最近 30 分钟的 Deployment/ConfigMap/Secret 变更事件附在告警尾部（Prometheus alertmanager 的 enrichment 或 k9s 侧的自定义视图都能做），"变没变"从群聊降级为告警自带字段；<strong>第二，变更单门禁</strong>——所有 ConfigMap 变更走 GitOps（PR 合并才生效），CI 第 387 条日志的问题就不会发生，发布记录是 PR 列表不是日志海；<strong>第三，审计快查通道</strong>——一条 <code>kubectl get events --sort-by=.lastTimestamp | grep -i change</code> 的包装脚本放进 runbook 首行。这三件事的成本都不高，但把 79% 的命中率变成制度化的 30 秒验证——这比任何排障工具的 ROI 都高。</p>
+      <p><strong>③ 沉淀成体系：把"天才的临场判断"翻译成三层公共品。</strong>第一层是<strong>分类学公共品</strong>：02 节那张"状态 → 含义 → 第一动作"表，进团队 runbook 的第一页，新人排障先背表再学命令——状态分类学是唯一不依赖经验的部分，也是最该标准化的部分。第二层是<strong>工具公共品</strong>：实战一的四步命令做成一条脚本（输入 Pod 名输出全部证据），实战三的 kubectl debug 封装成带 netshoot 镜像预拉的别名——工具的摆放位置写进 runbook，新人不需要知道 kubectl debug 的所有参数，只需要知道"容器进不去就找这条别名"。第三层是<strong>反馈公共品</strong>：每次 P1+ 事故的复盘必须产出至少一条"新告警规则"（这次是"ConfigMap 变更后 5 分钟内关联服务异常"的关联告警 + 退出码 137 专项告警），沉淀进监控而不是只沉淀进文档——文档会过时，告警永远在值班。三层做完的效果是把 15 分钟的收敛速度从"你个人的能力"变成"组织的默认水位"；衡量它生效的指标是新人第一次独立值班的 MTTR——<strong>方法论的价值不在你自己快，在于让最慢的那个人也快。</strong></p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://kubernetes.io/zh-cn/docs/tasks/debug/debug-application/" target="_blank" rel="noopener">Kubernetes 官方文档《排查运行中的应用》</a>（Pod 状态分类、事件/日志/退出码证据链的官方排查路径一手出处）；配套阅读 <a href="https://kubernetes.io/zh-cn/docs/tasks/debug/debug-cluster/" target="_blank" rel="noopener">《排障集群》</a>与 <a href="https://kubernetes.io/zh-cn/docs/tasks/debug/debug-application/debug-running-pod/" target="_blank" rel="noopener">《调试运行中的 Pod》（kubectl debug/ephemeral container）</a>。</p>
+    <p>延伸：GitHub 2020-07-13 Availability Report（三因素级联故障复盘·OOM+ImagePullPolicy+DNS）、Komodor《2025 Enterprise Kubernetes Report》（79% 事故源于变更·MTTD/MTTR 中位数）、Kubernetes 官方《Pod 生命周期》（CrashLoopBackOff 退避与 1.28 十分钟清零）、NodeLocal DNSCache 官方文档（ndots:5 与 conntrack 竞态）、Fairwinds《2023 Kubernetes Benchmark Report》（探针/资源配额缺失比例）、k9s/stern 仓库作工具延伸。系列内：<a href="0044-k8s-configmap-secret.html">0044 ConfigMap/Secret</a>（探针纪律与配置变更生效路径）、<a href="0070-container-supply-chain-security.html">0070 容器供应链安全</a>（distroless 删 shell 的安全红利与排障代价）、<a href="0062-k8s-network-policy.html">0062 网络策略</a>（四层网络排障的邻居专题）、<a href="0061-k8s-storage-pv-pvc-csi.html">0061 存储卷</a>（三道关卡定位法）、<a href="0073-k8s-operator-pattern.html">0073 Operator 模式</a>（自愈机制的正确与错误姿势）、<a href="0029-skywalking-tracing.html">0029 链路追踪</a>与 <a href="0069-opentelemetry-observability.html">0069 OTel</a>（证据链向上延伸到全链路观测）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0073-k8s-operator-pattern.html">← 上一期：Kubernetes Operator 模式</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 74 期 · Kubernetes 系列 · K8s 线这一轮告一段落，下期回十类技术栈循环</p>
+  <p>☸️ 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
