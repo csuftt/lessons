@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · 工业协议接入：Modbus、OPC UA 与 Sparkplug B | 2026-12-04</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0075</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0074-k8s-troubleshooting.html">上一期：Kubernetes 排障实战</a> · <a href="https://www.bilibili.com/video/BV1uWCVzjED2" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">IOT · 物联网系列第 5 讲（工业协议接入篇；0074 预告的十类循环物联网位，连 2 期第 1 期）</p>
+  <h1>工业协议接入：Modbus、OPC UA 与 Sparkplug B</h1>
+  <p class="subtitle">物联网线前几讲聊的都是"IP 网内的设备"——<a href="0045-mqtt-emqx-cluster.html">MQTT</a>、<a href="0046-iot-long-connection-gateway.html">长连接网关</a>、<a href="0063-iot-thing-model-rule-engine.html">物模型</a>。但制造业现场一大半资产根本不在 IP 网里：PLC 走 Modbus 串行总线、仪表挂在 RS-485 干线上、新一些的产线才有 OPC UA。<strong>这一讲讲工厂现场到平台之间这一段——协议在两代之间（1979 年的 Modbus 与 2008 年的 OPC UA），数据在语义两层之间（裸寄存器与自描述信息模型）</strong>。从一个"网关显示在线、平台却收到天文数字"的现场翻车讲起，把 Modbus 的轮询账与字节序坑、OPC UA 的三层安全与信息模型、以及 Sparkplug B 把两者接进 MQTT 世界的"出生/死亡证书"一次讲透。</p>
+  <div class="lesson-meta">
+    <span class="tag cat">📡 IoT 平台</span>
+    <span class="tag-date">📅 2026-12-04 · 第 75 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：一条产线的两次翻车</h2>
+
+  <h3>翻车一：温度 25.3℃ 读成了 1.4×10²³</h3>
+  <p>某汽车零部件厂给热处理产线做数采改造，八台温控器走 RS-485 总线、Modbus RTU 协议，边缘网关轮询读寄存器。联调第一天数据就"不对劲"：网关显示全部在线、无 CRC 错误，但平台上其中两台温控器的温度值是 <strong>1.4×10²³ 这样天文数字</strong>，另外几台"看起来正常"。工程师第一反应怀疑平台解析 bug，查了两个小时——最后发现是<strong>字节序</strong>：这台温控器的 32 位浮点温度存在两个 16 位寄存器里，用的是 <strong>CDAB（字交换）排法</strong>，而网关按 Modbus 规范默认的 ABCD（大端）去拼。同一个值 25.3℃，IEEE 754 编码 41 CA 66 66，按 CDAB 解出来就是 1.4×10²³——<strong>协议只规定"字内大端"，字与字怎么排、厂商自由发挥</strong>，四种排法（ABCD/CDAB/BADC/DCBA）在现场全都存在。"看起来正常"的几台只是恰好同厂商。更麻烦的是量纲：寄存器是 16 位整数没有小数，温度 25.3℃ 在寄存器里是 253——这就是 0063 讲过的"×100 整数"坑在工业侧的原生形态。</p>
+
+  <h3>翻车二：9600 波特率带 32 台，频率刷新慢得像幻灯片</h3>
+  <p>同一支团队后来接一条包装线：一台 PLC 通过 Modbus RTU 控制 32 台变频器，平台要求 500 毫秒内刷新一轮状态。方案评审时没人算账，现场调了半天发现刷新一轮要 <strong>1.3 秒</strong>。把账摊开：9600 波特率、8N1 下每字节约 1.04 毫秒，读 2 个寄存器的单次事务（请求 8 字节 + 响应 9 字节 + 帧间隔 3.65 毫秒 + 从站处理 20 毫秒）约 41 毫秒，32 台串行轮询 = <strong>41×32 ≈ 1.3 秒</strong>。<strong>Modbus RTU 是半双工主从一问一答，从站必须排队，并发不存在</strong>——这个物理约束决定了：点位数 × 刷新率的上限在总线侧，不在你的代码里。最后靠"分端口分组轮询 + 关键量高频、辅助量低频"才压进预算。</p>
+
+  <div class="callout">
+    <span class="callout-title">一句话定位</span>
+    <p><strong>工业协议接入的三大坑全是"账"：字节序的账（协议管一半，厂商管另一半）、轮询周期的账（半双工串行是物理上限）、语义的账（寄存器地址表是合同，但没有自描述）。三个坑分别对应三个架构决策：字节序归点位配置、轮询归容量规划、语义归信息模型。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：两代协议与它们各自的世界观</h2>
+
+  <h3>Modbus：1979 年的"寄存器银行"</h3>
+  <p>Modbus 诞生于 1979 年（Modicon 公司为 PLC 设计），本质是一个<strong>寄存器银行读写协议</strong>：主站发"读从站 3 号、功能码 03、地址 0x0064 起、5 个保持寄存器"，从站回字节流。它惊人地长寿——实现极简、无版税、任何单片机都能跑——但长寿的代价是<strong>协议本身近乎零语义</strong>：寄存器地址里放的是温度还是电流、是 16 位整数还是两个寄存器拼的 32 位浮点、要不要除以 10——全靠厂商手册里的"寄存器地址表"，那是纸上的合同，机器读不了。四个硬约束架构师必须心里有数：</p>
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>约束</th><th>数字/规则</th><th>架构含义</th></tr></thead>
+    <tbody>
+      <tr><td><strong>单次读上限</strong></td><td>功能码 03/04 一次 ≤125 个寄存器（PDU 253 字节反推）</td><td>超限返回异常码 03；稳妥从 100 起试探设备实际上限</td></tr>
+      <tr><td><strong>总线设备数</strong></td><td>RS-485 无中继器 ≤32 台（EIA-485 电气规范）</td><td>大型产线必须分总线分端口，一块网关多路串口是常态</td></tr>
+      <tr><td><strong>串行轮询</strong></td><td>半双工一问一答，轮询周期 = Σ单次事务</td><td>容量规划的第一公式；失联表占满超时（500 毫秒）相当于 4 台正常表的时间</td></tr>
+      <tr><td><strong>字节序四种排法</strong></td><td>ABCD / CDAB / BADC / DCBA</td><td>协议只定字内大端；32 位值靠"写已知值 1.0 读回来试"消歧</td></tr>
+      <tr><td><strong>无认证无加密</strong></td><td>协议层零安全</td><td>必须靠网络隔离（专网/单向网闸/防火墙白名单）兜底，别裸奔到 IT 网</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="code-note">轮询账的算法见 01 节：单事务 = 请求帧耗时 + 3.5 字符静默 + 从站处理 + 响应帧耗时；波特率翻倍，传输部分减半但<strong>从站处理时间不变</strong>（这是很多"提速"方案算错的地方）。最容易被忽略的语义：<strong>轮询周期 = 任何一个点位的最坏刷新延迟</strong>——拿平均响应时间做设计是错的。</p>
+
+  <h3>OPC UA：2008 年的"自描述语义世界"</h3>
+  <p>OPC UA（IEC 62541）是工业界对"零语义"的系统性回答，三个核心设计：</p>
+  <ul>
+    <li><strong>信息模型自描述</strong>：数据不是"地址 0x0064 的两个字节"，而是地址空间里的<strong>节点（Node）</strong>——有类型、有名称、有工程单位、有工程量程。客户端连接后<strong>浏览（Browse）</strong>地址空间就知道有什么可读，不用人手抄地址表。行业语义靠<strong>伴生规范（Companion Specification）</strong>扩展：PLCopen（PLC 程序模型）、Euromap（注塑机）、MTConnect（机床）——两台支持同一伴生规范的设备，数据模型天然兼容。</li>
+    <li><strong>三层安全</strong>：应用层（X.509 应用实例证书双向信任）、消息层（None/Sign/SignAndEncrypt 三档，生产必须 SignAndEncrypt 并关掉 None）、用户层（匿名/用户名密码/X.509 用户证书 + RBAC 按角色限节点访问）。<strong>应用互信 ≠ 用户授权</strong>——受信的客户端仍可能请求超出其角色的数据，两层必须分别评估。</li>
+    <li><strong>订阅推送</strong>：客户端不再轮询，而是订阅节点、由服务端按值变化或采样间隔<strong>回调通知</strong>（MonitoredItem + 订阅队列）——从根本上绕开 Modbus 的轮询账。</li>
+  </ul>
+
+  <div class="card-tip">
+    <p><strong>但 OPC UA 不是"免费的午餐"</strong>：①C/S 模式下每个客户端与服务器建独立会话，服务器侧连接数与监控项队列是容量项——实测中"50 个客户端 × 每个订阅 5000 点位"就能把普通工控机拖进 CPU 瓶颈；②安全配置的运维成本不低——一个 50 台 OPC UA 设备的工厂用自签名证书要维护 50×50=2500 个信任关系，企业 PKI 统一签发才是正解；③证书有两棵独立的 PKI 树（应用实例证书树与用户证书树），混用会出现"证书看起来有效却鉴权失败"的诡异错误。Part 14 定义的 Pub/Sub 模式（UADP/JSON over MQTT 或 UDP 组播）补扩展性，但工业现场成熟度仍以 C/S 为主。</p>
+  </div>
+
+  <h3>Sparkplug B：MQTT 世界里的"运单与交接规则"</h3>
+  <p>把 Modbus/OPC UA 的数据送进 MQTT 平台世界（对接 0045 讲的集群、0063 讲的物模型），缺的不是传输而是<strong>语义与状态</strong>——裸 MQTT 只管把字节送到，不规定主题怎么命名、载荷什么结构、设备掉线怎么被发现。Sparkplug B（Eclipse 基金会规范、已发布为 ISO/IEC 20237:2023、当前 3.0 版）补上这一层，三件设计：</p>
+  <ul>
+    <li><strong>统一主题命名空间</strong>：<code>spBv1.0/{Group}/{MessageType}/{EdgeNode}/{Device}</code>——任何遵循规范的消费端都能按主题结构识别消息来源，跨厂商免约定。</li>
+    <li><strong>Protobuf 载荷 + 15+ 工业数据类型</strong>：每个指标（Metric）带名称/别名/时间戳/类型/元数据（单位、精度、质量）——实测同样发 1000 个浮点数，JSON 约 85KB，Sparkplug B 约 18KB（省 79%）。</li>
+    <li><strong>出生/死亡证书状态机</strong>（Sparkplug 的灵魂）：网关连接时先在 MQTT 遗嘱（Will）里登记 NDEATH，随后发 NBIRTH 声明节点全量点位表，每台设备发 DBIRTH 声明自身点位；稳态只发 DDATA<strong>按变化上报（RBE）</strong>；设备失联由网关代发 DDEATH，网关猝死由 Broker 代发遗嘱 NDEATH，主站把受影响数据标成 STALE（质量码 500，历史库留下清晰断点而非数据凭空消失）；恢复时必须重发完整 Birth 重建别名映射——<strong>不能直接续发 DDATA，因为 DDATA 不带类型定义</strong>。</li>
+  </ul>
+  <p>最反直觉的一条纪律：<strong>不能靠"没收到 DDATA"判离线</strong>。RBE 下"没数据"是常态——一个温度点稳定两小时不发消息完全正常，"没消息"才是异常。离线判据 = 显式死亡证书 + MQTT 会话状态，不是数据超时。照老 SCADA 习惯配"30 秒没数据就报通信中断"，现场会满屏误报。载荷里还有递增序列号 seq（0~255 循环）用于检测丢包/乱序/过期 Birth。</p>
+</section>
+
+<!-- ================= 03 架构 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：分层接入与三个关键决策</h2>
+
+  <h3>分层架构：语义在机器层，分发在平台层</h3>
+  <div class="diagram" style="margin:1.2rem 0;">
+  <svg viewBox="0 0 760 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="工业协议分层接入架构">
+    <defs>
+      <marker id="arr75" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker>
+    </defs>
+    <style>
+      .bx{fill:#f8fafc;stroke:#94a3b8;stroke-width:1.4}
+      .b1{fill:#ecfdf5;stroke:#10b981;stroke-width:1.8}
+      .b2{fill:#eef2ff;stroke:#6366f1;stroke-width:1.8}
+      .b3{fill:#fff7ed;stroke:#f59e0b;stroke-width:1.8}
+      .lb{font:600 14px sans-serif;fill:#1e293b;text-anchor:middle}
+      .ls{font:11px sans-serif;fill:#475569;text-anchor:middle}
+      .ln{stroke:#64748b;stroke-width:1.8;fill:none;marker-end:url(#arr75)}
+    </style>
+    <rect class="b1" x="20" y="24" width="345" height="64" rx="10"/>
+    <text class="lb" x="192" y="48" style="fill:#047857">现场层：PLC / 仪表 / 变频器</text>
+    <text class="ls" x="192" y="68">Modbus RTU(TCP) · 私有协议 · 少数新设备 OPC UA</text>
+    <rect class="bx" x="400" y="24" width="340" height="64" rx="10"/>
+    <text class="lb" x="570" y="48">边缘网关（Edge Node）</text>
+    <text class="ls" x="570" y="68">协议驱动 · 点位配置(字节序/量纲) · 死亡代发</text>
+    <rect class="b2" x="20" y="128" width="345" height="64" rx="10"/>
+    <text class="lb" x="192" y="152" style="fill:#4338ca">Sparkplug B 上行（MQTT）</text>
+    <text class="ls" x="192" y="172">NBIRTH/DBIRTH/DDATA · RBE · 别名压缩 · seq</text>
+    <rect class="b3" x="400" y="128" width="340" height="64" rx="10"/>
+    <text class="lb" x="570" y="152" style="fill:#b45309">MQTT Broker 集群（UNS 骨干）</text>
+    <text class="ls" x="570" y="172">多站点分发 · 订阅消费 · 0045 的 HA/共享订阅</text>
+    <rect class="bx" x="130" y="232" width="500" height="64" rx="10"/>
+    <text class="lb" x="380" y="256">消费层：时序库 / MES / 监控 / AI 分析</text>
+    <text class="ls" x="380" y="276">数据落库链路归数据线（Flink/湖仓）；物模型映射归 0063——本层只订阅不集成</text>
+    <line class="ln" x1="365" y1="56" x2="398" y2="56"/>
+    <line class="ln" x1="570" y1="88" x2="570" y2="126"/>
+    <line class="ln" x1="570" y1="192" x2="570" y2="230"/>
+    <text class="ls" x="380" y="116" style="fill:#047857">语义归机器层（OPC UA 伴生规范/点位表）</text>
+    <text class="ls" x="380" y="212" style="fill:#b45309">分发归平台层（UNS：一次发布处处订阅）</text>
+  </svg>
+  </div>
+  <p>分层的裁决线只有一条：<strong>语义强的活放机器/网关层（OPC UA 直连或点位配置），数据分发强的活放平台层（MQTT/UNS）</strong>。行业里已经有清晰的共识口径：OPC UA 负责机器语义与本地集成（单元级、车间级），Sparkplug B over MQTT 负责大规模遥测分发（厂级、企业级），<strong>两不互换</strong>——需要亚 10 毫秒控制回路的场景两个都别上，硬实时留给现场总线（PROFINET/EtherCAT）。工业数据平台调研给出的经验法则：<strong>节点数 &lt;1000 且语义优先 → OPC UA；节点数上万且规模优先 → Sparkplug B；两者都要 → 混合分层</strong>（这也是当前 UNS 统一命名空间架构的主流形态：边缘网关归一协议后以 Sparkplug B 进 Broker，下游全走订阅）。</p>
+
+  <h3>关键决策一：网关形态——盒子还是软件</h3>
+  <p>现场侧三种形态各有领地：①<strong>协议网关盒子</strong>（串口多路 + 以太网口 + 本地缓存）——传统产线的默认选择，断网缓冲（本地队列存报文、恢复补传）与数据降频（稳态拉长上报间隔、突变实时外发）是盒子不可省的两个职责；②<strong>边缘软件栈</strong>（工业 PC 上跑 Kepware 类协议中间件或自研数采 Agent）——灵活、可版本化、能与 0063 的物模型映射同层部署；③<strong>PLC/SCADA 原生 OPC UA 直发</strong>——省一层转换，但只适用于新设备，且把分发能力压在 PLC 上（连接数容量受限）。选型判据是三个问题：<strong>存量设备有多少（决定协议转换工作量）、断网时业务要数据还是拒收（决定缓冲深度）、点位变更频率（决定配置要不要走 GitOps）</strong>。</p>
+
+  <h3>关键决策二：点位配置是数据合同，要有版本管理</h3>
+  <p>01 节两个翻车的共同根因：<strong>寄存器地址表、字节序、量纲系数这些"纸上合同"没有工程化管理</strong>。点位配置（哪个设备哪个寄存器、什么类型、什么字节序、乘什么系数、映射到哪个标准属性）必须：随仓库走版本管理（0063 讲的"供应商差异止步于映射层"在工业侧的落点）；<strong>用"写已知值读回来"程序化验证字节序</strong>（往设备写 1.0 的 float，读回来按四种排法各解一遍，符合物理常识的胜出）；上线前过一轮"点位自检"（全量读一次、比对量纲合理性——温度不可能 10²³，也不可能超过传感器量程）。</p>
+
+  <h3>关键决策三：安全边界——OT 网的"单向门"</h3>
+  <p>Modbus 零安全、Sparkplug B 规范本身也不含加密（二进制 ≠ 加密，Protobuf 明文载荷用公开 proto 文件就能解）。安全全靠下层与网络侧：<strong>MQTT over TLS（8883）+ 客户端证书</strong>（接 0064 的设备身份体系）、Broker 主题 ACL（写命令的 DCMD 主题单独授权，读遥测的只能订阅 DDATA）、<strong>OT/IT 之间防火墙白名单只放行 Broker 端口</strong>——网关是唯一跨界的桥，爆炸半径就收敛在网关上。2026 年的背景数字：46% 的工业企业在过去一年经历过网络安全事件，IT/OT 集成点被列为第二大薄弱环节——协议接入层的安全设计不是可选项。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三条可复制的落地代码</h2>
+
+  <h3>实战一：pymodbus 读寄存器 + 字节序四试消歧</h3>
+  <div class="codeblock">
+  <pre><code>from pymodbus.client import ModbusSerialClient
+import struct
+
+c = ModbusSerialClient("/dev/ttyUSB0", baudrate=9600,
+                        parity="N", stopbits=1, timeout=1.0)  # 超时=手册典型×3
+c.connect()
+# 读 2 个保持寄存器(功能码03): 32位浮点温度
+rr = c.read_holding_registers(0x0064, count=2, slave=3)
+raw = [rr.registers[0], rr.registers[1]]
+
+for order in ("&gt;f", "&lt;f", "&gt;H&lt;H", "&lt;H&gt;H"):  # 四种排法各试一遍
+    try:
+        v = struct.unpack(order, struct.pack("&gt;HH", *raw))[0]
+        if 0 &lt; v &lt; 300:            # 物理常识过滤: 热处理温度量程
+            print(f"字节序 {order} 胜出: {v:.1f} 度")
+    except struct.error:
+        pass
+# 字节序消歧后, 把排法写进点位配置入库——别靠人记
+</code></pre>
+  </div>
+  <p class="code-note">超时按"手册典型响应时间 ×3"起步（有些仪表内部采样计算要几百毫秒）；四试消歧的本质是<strong>用物理量程当过滤器</strong>，把"纸上合同"里最不可靠的一栏（字节序）变成程序化验证。验证结论写进点位配置文件，下次换设备时这就是回归用例。</p>
+
+  <h3>实战二：OPC UA 订阅（python-opcua/asyncua）</h3>
+  <div class="codeblock">
+  <pre><code>import asyncio
+from asyncua import Client, ua
+
+async def main():
+    url = "opc.tcp://plc-line3:4840/UA/Server"
+    async with Client(url=url) as client:      # 生产再叠证书+SignAndEncrypt
+        # 浏览地址空间——不需要人手抄地址表
+        root = client.nodes.root
+        temps = await root.get_children()
+        # 订阅: 值变化回调, 不轮询
+        sub = await client.create_subscription(500, handler)
+        node = client.get_node("ns=2;s=HeatZone3.Temperature")
+        await sub.subscribe_data_change(node)
+        await asyncio.sleep(3600)              # 通知由服务端推
+
+class Handler:
+    def datachange_notification(self, node, val, data):
+        print(f"{node} → {val}")               # 带工程单位的语义值
+
+asyncio.run(main())
+</code></pre>
+  </div>
+  <p class="code-note">与 Modbus 的本质差异一目了然：<strong>浏览发现 + 订阅推送</strong>替代了抄地址表 + 轮询。回调里拿到的 val 是带类型的语义值（不再手工拼字节）；500 是订阅的采样/队列参数（毫秒），不是轮询周期。生产化的三件事：证书双向信任、SecurityMode 换 SignAndEncrypt、给网关单独建只读用户（RBAC 限节点）。</p>
+
+  <h3>实战三：Sparkplug B 生命周期（tahu 简化骨架）</h3>
+  <div class="codeblock">
+  <pre><code>import paho.mqtt.client as mqtt
+
+G, E, D = "Plant1", "GW-01", "PLC-001"
+TOPIC = f"spBv1.0/{G}/{{}}/{E}"          # 消息类型占位
+
+def on_connect(c, userdata, flags, rc):
+    # ① 连接即登记遗嘱: 网关猝死时 Broker 代发 NDEATH
+    #    (遗嘱在 connect 时写入, payload 带 bdSeq)
+    # ② 连接成功 → 发 NBIRTH: seq=0, 全量节点点位+别名
+    c.publish(TOPIC.format("NBIRTH"), encode_nbirth(bdseq))
+    # ③ 每台设备一条 DBIRTH: 点位名/类型/当前值
+    c.publish(f"{TOPIC.format('DBIRTH')}/{D}", encode_dbirth())
+
+def on_message(c, userdata, msg):
+    if "NCMD" in msg.topic and is_rebirth(msg):
+        on_connect(c, None, None, 0)        # ④ 主站要求重发 Birth
+
+c = mqtt.Client(client_id=E, clean_session=True)
+c.will_set(TOPIC.format("NDEATH"), encode_ndeath(bdseq))
+c.on_connect, c.on_message = on_connect, on_message
+c.tls_set(); c.connect("broker.plant.internal", 8883)
+# 稳态: 值变化才发 DDATA(带递增 seq); 设备失联→网关代发 DDEATH
+</code></pre>
+  </div>
+  <p class="code-note">骨架浓缩了状态机的四个关键动作：<strong>遗嘱登记在 connect 之前、Birth 全量声明在 connect 之后、Rebirth 命令触发重建、稳态 RBE 只发变化</strong>。两个易错点再强调一次：设备恢复<strong>必须重发 DBIRTH</strong>（DDATA 不带类型，主站靠 Birth 缓存的"名称↔别名↔类型"映射回查）；NDEATH 遗嘱的时间戳不代表真实离线时刻（CONNECT 时就写死了），主站要用收到时刻——<strong>网关侧 NTP 时钟同步是硬要求</strong>。</p>
+
+  <div class="note">
+    <p><strong>三笔账：</strong>①<strong>带宽账</strong>——1000 个浮点 JSON 85KB vs Sparkplug B 18KB，RBE + 别名再砍稳态流量（稳定点几小时没消息是常态）；②<strong>集成账</strong>——点对点集成随系统数组合增长（50 数据源 × 20 消费方 ≈ 200+ 集成点），UNS 一次发布处处订阅，新增消费方 = 写一条订阅，不是新拉一条集成；③<strong>数据质量账</strong>——死亡证书 + STALE 质量码让历史库留下"数据断点"而不是"数据凭空消失"，断网补传的缓冲数据要带原始时间戳补写，别用补传时刻冒充采集时刻。</p>
+  </div>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>Modbus 的三个物理账本：</strong>单次读 ≤125 寄存器、RS-485 无中继 ≤32 台、半双工串行轮询（9600 波特率 32 台约 1.3 秒/轮）——轮询周期 = 任何点位的最坏刷新延迟，容量规划拿最坏情况算，不拿平均响应算。</li>
+    <li><strong>字节序是"协议管一半"的合同：</strong>Modbus 只定字内大端，32 位值四种排法（ABCD/CDAB/BADC/DCBA）厂商自由发挥——用"写已知值 1.0 读回来"程序化消歧，结论写进点位配置入库，别靠人记。</li>
+    <li><strong>OPC UA 三层安全缺一不可：</strong>应用证书互信 ≠ 用户授权；生产端点必须 SignAndEncrypt 并关掉 None；50 台设备的自签名证书 = 2500 个信任关系，企业 PKI 统一签发是正解。</li>
+    <li><strong>Sparkplug B 的灵魂是出生/死亡证书，不是 Protobuf：</strong>Birth 声明全量点位（免人工配点）、RBE 按变化上报（省流量是顺带）、Death 显式宣告离线（历史库留断点不留黑洞）；离线判据 = 死亡证书 + 会话状态，<strong>不是"没收到数据"</strong>。</li>
+    <li><strong>分层裁决线：</strong>语义强的活放机器层（OPC UA/点位配置），分发强的活放平台层（MQTT/UNS）；亚 10 毫秒控制回路两个都别上，硬实时留给现场总线。</li>
+    <li><strong>设备恢复必须重发 DBIRTH：</strong>DDATA 不带类型定义，主站靠 Birth 缓存的映射回查——直接续发 DDATA 是现场最典型的"恢复后数据全错"根因。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：老厂区 300 台 Modbus 设备 + 新车间 OPC UA 产线，要统一接进 MQTT 平台——网关怎么摆？字节序坑怎么防复发？为什么不能靠"30 秒没数据"判离线？</summary>
+    <div class="details-body">
+      <p>背景：你是集团 IoT 平台的架构师。老厂区是十年积累：约 300 台 Modbus RTU 设备分布在 12 条 RS-485 总线上（波特率从 9600 到 19200 不等），寄存器地址表是十几份扫描版 PDF；新车间一条产线全部支持 OPC UA。集团要求所有数据统一进 MQTT 平台的统一命名空间（UNS），下游有时序库、MES、能耗分析三组消费方。三问：<strong>① 网关层怎么设计——盒子、软件栈还是原生直发？12 条总线怎么分？② 字节序/量纲这些"纸上合同"怎么工程化，防止 01 节的天文数字翻车在新项目复发？③ 下游时序库团队问"我们怎么知道设备掉线了"——为什么'30 秒没收到 DDATA 就报离线'是错的？正确的离线判据是什么？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 网关分层：按"协议代际 + 物理约束"切，不按组织架构切。</strong>老厂区 12 条 RS-485 总线是物理事实：每条 ≤32 台、半双工串行轮询、波特率不齐——这意味着<strong>每条总线一个串口通道、分通道独立轮询周期</strong>（9600 的按 1.3 秒/轮的账定刷新率，19200 的按 0.98 秒/轮定，关键量高频、辅助量低频分组），一个网关盒子带多路串口（或 3~4 台网关分摊）承接；老设备的 OPC UA 直发不存在——十年前的 PLC 根本没有 OPC UA 栈，协议转换是唯一路径。新车间产线相反：<strong>OPC UA 原生直连边缘软件栈</strong>（工业 PC 跑数采 Agent，浏览地址空间 + 订阅推送，不落 Modbus 那套地址表），语义在机器层就拿到，网关只做"OPC UA → Sparkplug B"的桥接（消费 OPC UA 订阅回调、发布 NBIRTH/DBIRTH/DDATA）。两种形态汇到同一条纪律上：<strong>上行统一 Sparkplug B 进 Broker</strong>，下游三组消费方（时序库/MES/能耗分析）各自订阅，点对点集成数量从 3×2=6 条收敛为 3 条订阅。容量上还要算 OPC UA 侧的账：新产线客户端连接数与订阅点位数是服务器侧容量项，数采 Agent 是唯一客户端（单连接聚合全部点位），比让三个消费方直连 OPC UA 服务器省两份会话与队列资源。</p>
+      <p><strong>② "纸上合同"工程化 = 点位配置进版本管理 + 程序化验证 + 上线自检三道闸。</strong>第一道闸：把 12 条总线的寄存器地址表从扫描 PDF 转成结构化点位配置文件（设备 ID/寄存器地址/类型/字节序/量纲系数/映射到的标准属性——最后一栏对接 0063 物模型），<strong>随仓库走 Git 版本管理、走评审</strong>——供应商差异止步于映射层，应用侧永远只看标准属性。第二道闸：字节序程序化消歧（往设备写已知值 1.0 读回来，四种排法各解一遍，物理量程过滤胜出），验证结论直接写进点位配置；对只读设备（写不了的仪表），用"读多台同型号设备比对 + 量纲合理性"替代。第三道闸：上线前全量自检——每台设备读一轮，所有点位过"量纲合理性断言"（温度 0~300℃、电流不超过铭牌、频率 45~65Hz），任何天文数字当场拦截。三道闸的本质是把 01 节那种"查两个小时才发现是字节序"的隐性知识，变成每次接入都自动跑的流水线。</p>
+      <p><strong>③ "30 秒没数据"是 RBE 语义下的伪判据；离线判据 = 死亡证书 + 会话状态。</strong>Sparkplug B 稳态按变化上报（RBE）：一个温度点稳定两小时不发 DDATA 完全正常——"没数据"是常态，"没消息"才是异常。如果配 30 秒数据超时报离线，现场会满屏误报（所有稳态点位集体"报警"），值班一周后这条告警就会被静音，真离线反而没人看。正确判据分两层：<strong>显式层</strong>——DDEATH（网关代发，设备失联）与 NDEATH（Broker 代发遗嘱，网关猝死）是权威信号，收到即置 offline 并把该设备全部点位标 STALE 质量码；<strong>隐式层</strong>——对确实需要心跳语义的场景（比如规范允许的心跳点位或 NDATA 周期上报的网关自身指标），按"消息超时"判（任何 Sparkplug 消息都算活着），而不是"数据值超时"。给时序库团队的标准答案是：掉线感知来自死亡证书与 MQTT 会话状态（Will 机制），STALE 质量码让历史库留下清晰的数据断点——补传数据带原始采集时间戳补写。判据里唯一要小心的时间陷阱：NDEATH 遗嘱时间戳是 connect 时写死的、不代表真实离线时刻，主站一律用收到时刻，网关 NTP 同步是前置条件。</p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://sparkplug.eclipse.org/" target="_blank" rel="noopener">Eclipse Sparkplug 官方规范</a>（spBv1.0 主题命名空间、出生/死亡证书状态机、seq/bdSeq 语义、ISO/IEC 20237:2023 一手出处）；配套 <a href="https://www.eclipse.org/tahu/" target="_blank" rel="noopener">Eclipse Tahu 参考实现</a>。</p>
+    <p>延伸：OPC Foundation《IEC 62541 / OPC UA Specification》（信息模型/三层安全/Part 14 PubSub）、Modbus Organization《Modbus Application Protocol V1.1b3》《Modbus Serial Line V1.02》（125 寄存器上限、3.5 字符帧间隔）、EIA-485 电气规范、HiveMQ《MQTT Sparkplug B &amp; UNS 系列文》、工业数据平台调研 UNS 架构与 PULSE 分层（2026）、工业集成市场统计（IT/OT 集成点为第二大安全薄弱环节·2026）。系列内：<a href="0045-mqtt-emqx-cluster.html">0045 MQTT 与 EMQX 集群</a>（Broker 侧 HA 与共享订阅承接本期上行）、<a href="0063-iot-thing-model-rule-engine.html">0063 物模型与规则引擎</a>（点位映射止步于映射层的完整版）、<a href="0046-iot-long-connection-gateway.html">0046 长连接网关</a>（IP 侧设备接入对照）、<a href="0064-iot-device-identity-ota-security.html">0064 设备身份安全</a>（网关证书身份体系）、<a href="0039-tdengine-data-subscription.html">0039 TDengine 数据订阅</a>（数据落库链路的下游侧）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0074-k8s-troubleshooting.html">← 上一期：Kubernetes 排障实战</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 75 期 · 物联网系列 · 下期继续物联网线连 2 期（边缘计算框架 KubeEdge/EdgeX 或设备影子与数字孪生）</p>
+  <p>📡 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
