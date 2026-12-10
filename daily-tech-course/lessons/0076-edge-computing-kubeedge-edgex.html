@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · 边缘计算框架选型：KubeEdge 与 EdgeX Foundry | 2026-12-10</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0076</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0075-industrial-protocol-gateway.html">上一期：工业协议接入</a> · <a href="https://www.bilibili.com/video/BV1KCCHzvEZY" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">IOT · 物联网系列第 6 讲（边缘计算框架篇；0075 预告的连 2 期第 2 期，物联网线这一轮告一段落回十类循环）</p>
+  <h1>边缘计算框架选型：KubeEdge 与 EdgeX Foundry</h1>
+  <p class="subtitle">上一讲把数据从车间现场接到了 <a href="0075-industrial-protocol-gateway.html">MQTT 平台</a>——但接进来只是开始：数据在边缘产生，就该在边缘处理（视频抽帧、阈值判断、本地联动），只把结论回传云端。<strong>这一讲讲"边缘上跑的这些应用谁来管"：全国几百个站点的边缘节点，发版怎么发、断网怎么办、重启了怎么活回来。</strong>从一次"裸 K8s + 发布脚本"的连锁翻车讲起，把 KubeEdge 的云边协同与离线自治、EdgeX 的四层微服务与数据管道、以及"管应用 vs 管数据"这条选型裁决线一次讲清。</p>
+  <div class="lesson-meta">
+    <span class="tag cat">📡 IoT 平台</span>
+    <span class="tag-date">📅 2026-12-10 · 第 76 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：三百个站点的两次翻车</h2>
+
+  <h3>翻车一：一根光缆，废掉一夜</h3>
+  <p>某连锁零售企业做门店智能化改造：全国约 300 家门店，每店 1~2 台工控机跑视频分析与数采应用。团队的选择很"主流"：门店工控机上直接装标准 Kubernetes 节点，加进云端一个集群，kubectl 统一管理。运行三个月后出事了：一次运营商光缆被施工挖断，云边专线断了约 4 小时。链路恢复后，值班工程师发现<strong>三分之一的门店节点上 Pod 集体消失</strong>——云控制面在失联约 40 秒后把这些节点标成 NotReady，默认的容忍超时（约 5 分钟）一过就开始驱逐上面的 Pod；而边缘 Pod 被驱逐后想重新调度拉起，<strong>镜像仓库在云端</strong>——弱网窗口里拉镜像反复失败，应用起不来。边缘算力、摄像头、本地网络全都健康，唯一断的是那条云边专线，<strong>但边缘业务照样被云端的"缺席判决"干掉了</strong>。这与 0074 讲的 GitHub 事故同构：修复依赖看不见，故障被管理动作放大。</p>
+
+  <h3>翻车二：一次发版，八个小时</h3>
+  <p>第二件事更日常：应用每个月发版。300 个门店、每个节点一条 SSH 通道跑发布脚本，脚本要处理"门店晚上断电、白天才开机"的时序错位——一次全量滚动 8 小时，中间任何一步超时都要人工登录重跑。团队真正想要的是"边缘应用像云上一样声明式下发、弱网也能最终一致"，但<strong>标准 K8s 的三个隐含假设在边缘全不成立</strong>：节点常在线、网络可靠、控制面始终可达。</p>
+
+  <div class="callout">
+    <span class="callout-title">一句话定位</span>
+    <p><strong>边缘框架要解决的不是"边缘能不能跑容器"——能跑；是"边缘在弱网、断电、异地分布下还能被可靠地管理"。KubeEdge 把 Kubernetes 控制面"消息化"延伸到边缘，换离线自治；EdgeX 把协议接入与数据管道做成微服务底座，换南向标准化。管理对象是应用选前者，是数据选后者，两者可以叠加。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：两条路线的世界观</h2>
+
+  <h3>先算裸 K8s 在边缘的三笔账</h3>
+  <p>为什么"门店直接装 K8s 节点"会翻车？三笔账摆开：</p>
+  <div class="tbl-wrap">
+  <table>
+    <thead><tr><th>账本</th><th>数字/机制</th><th>边缘含义</th></tr></thead>
+    <tbody>
+      <tr><td><strong>内存账</strong></td><td>原生 kubelet 常驻内存实测 300~500MB</td><td>门店工控机若只有 2~4GB 内存，kubelet + 容器运行时就吃掉一大半；KubeEdge 裁剪版边缘代理（EdgeCore）官方建议节点预留 256MB 级即可起步</td></tr>
+      <tr><td><strong>驱逐账</strong></td><td>失联约 40 秒标 NotReady，NoExecute 污点 + 默认容忍 300 秒开始驱逐</td><td>云边弱网是边缘<strong>常态</strong>而非异常，集中式缺席判决会把健康边缘打成空载</td></tr>
+      <tr><td><strong>重启账</strong></td><td>kubelet 重启需连 apiserver/etcd 取元数据</td><td>断网时段边缘断电重启，Pod 无法本地恢复——必须等云回来，边缘的"自治"为零</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3>KubeEdge：把控制面"消息化"，把元数据"下沉"</h3>
+  <p>KubeEdge 是 CNCF 毕业项目（华为 2018 年开源捐献），当前最新版本 v1.22（2025-11 发布，K8s 依赖升到 1.31）。它的设计就是冲着上面三笔账去的：</p>
+  <ul>
+    <li><strong>云边通道替代直连</strong>：云端 CloudCore（含 CloudHub，WebSocket/QUIC 服务端，默认端口 10000）与边缘 EdgeCore（EdgeHub 客户端）建双向通道，走<strong>消息级确认重传</strong>而非 K8s 原生的 list-watch 长轮询——弱网上消息可靠投递，断线重连后按序补齐。</li>
+    <li><strong>元数据下沉 SQLite</strong>：边缘的 MetaManager 把本节点需要的 Pod/ConfigMap/Secret 等元数据落在本地轻量库里；<strong>断电重启后 Edged（裁剪版 kubelet）直接从本地库读元数据把 Pod 拉起来，不需要云在场</strong>——这就是"边缘自治"的机制本体，01 节翻车一的正解。</li>
+    <li><strong>节点状态由边缘控制器裁决</strong>：云上的节点生命周期管理针对边缘节点做了适配，云边链路断不触发"驱逐边缘 Pod"的缺席判决。</li>
+    <li><strong>设备管理进 CRD</strong>：DeviceModel/Device 资源 + Mapper（协议适配器，Go/Java/C 三种框架）管南向设备，设备孪生（DeviceTwin）双向同步——承接上一讲的网关职能进云原生体系。</li>
+  </ul>
+  <p class="code-note">容量锚点：官方 Helm 默认 CloudCore 资源请求 100m CPU / 512Mi 内存；单 CloudCore 默认带 <strong>1000 个边缘节点</strong>（nodeLimit 可调，再往上要拆多个 CloudCore 实例并考虑消息吞吐）。</p>
+
+  <h3>EdgeX Foundry：边缘数据管道的微服务底座</h3>
+  <p>EdgeX Foundry 是 LF Edge 基金会项目（脱胎于 Dell 内部物联网平台，2017 年捐给 Linux 基金会），世界观与 KubeEdge 完全不同：<strong>不管容器编排，管"南向协议 → 数据标准化 → 北向导出"这条数据管道</strong>。四层微服务：</p>
+  <ul>
+    <li><strong>设备服务层（南向）</strong>：每种协议一个独立服务——Modbus、BACnet、OPC UA、MQTT、SNMP、ONVIF 摄像头……设备用 Device Profile（YAML）声明点位与读写权限，接入新设备不改代码。</li>
+    <li><strong>核心服务层</strong>：core-metadata（设备档案）、core-data（读数落库）、core-command（北向指令翻译成南向读写）、内部 MQTT 消息总线。</li>
+    <li><strong>支持服务层</strong>：eKuiper 规则引擎（SQL 写边缘规则，如温度超阈值本地告警）、调度、通知——<strong>断云期间规则照跑</strong>，本地闭环不依赖云端。</li>
+    <li><strong>应用服务层（北向）</strong>：订阅事件、过滤转换、导出到 Kafka/HTTP/MQTT/云平台——管道式函数链，可用 SDK（Go/Python）自定义。</li>
+  </ul>
+
+  <div class="card-tip">
+    <p><strong>EdgeX 4.0 "Odesa"（2025-03 发布，LTS 支持到 2027-03）是一堂活生生的"选边缘栈=选供应链"课</strong>：因为 Redis 转 BSL、HashiCorp Vault/Consul 转商业许可证，EdgeX 一次性把默认数据库换成 PostgreSQL、密钥库换成 OpenBao、注册中心换成 Core Keeper、内部消息总线从 Redis PubSub 换成 MQTT——<strong>上游许可证一变，边缘上万台网关的组件全要跟着动</strong>。收益也实在：完整部署运行时内存降约 38%（335MB→206MB）。给架构师的提醒：选框架时把"依赖的上游组件许可证与治理归属"列进评审表，这和选中间件时看 CNCF 孵化等级是同一个逻辑（0073 讲过）。</p>
+  </div>
+
+  <h3>裁决线：管应用还是管数据</h3>
+  <p>两个框架不是竞争关系，是<strong>坐标系不同</strong>：KubeEdge 管的是"边缘上跑什么应用、什么版本、什么配置"（应用编排坐标系）；EdgeX 管的是"数据从哪来、怎么标准化、往哪去"（数据管道坐标系）。三形态决策：</p>
+  <ul>
+    <li><strong>应用密集</strong>（视频分析、AI 推理、多应用混跑、跨节点调度）→ KubeEdge；</li>
+    <li><strong>协议与数据密集</strong>（几十种南向协议、多消费方导出、单网关无编排需求）→ EdgeX；</li>
+    <li><strong>两者都重</strong> → <strong>EdgeX 以容器形式跑在 KubeEdge 管理的节点上</strong>（社区常见组合）：KubeEdge 负责 EdgeX 全家桶自己的部署升级与离线自治，EdgeX 负责数据管道——编排与数据各归其位。</li>
+  </ul>
+</section>
+
+<!-- ================= 03 架构设计 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构设计：边缘自治不是特性，是设计法</h2>
+
+  <h3>选型三问（评审室里的裁决流程）</h3>
+  <ol class="steps">
+    <li><strong>边缘形态是什么？</strong>设备边缘（传感器/MCU，不归框架管）；近场边缘（单网关盒子，跑 EdgeX 单机足矣，上编排是杀鸡用牛刀）；现场/区域边缘（多节点机房、需要调度与 HA）→ 才进入 KubeEdge 的射程。</li>
+    <li><strong>管理的对象是应用还是数据？</strong>按上一节坐标系裁决；不确定就问"断网时必须活着的是什么"——是容器化应用选 KubeEdge，是采集与本地规则选 EdgeX。</li>
+    <li><strong>规模与网络质量？</strong>个位数站点、专线可靠 → 朴素方案（systemd + 配置管理）可能仍是最优解；<strong>几百节点起步、弱网常态、发版频繁</strong> → 边缘框架的工程收益才开始覆盖它的复杂度税。为 3 个盒子引入两层控制面，是和 0072 讲过的"重试预算"同类的隐性成本。</li>
+  </ol>
+
+  <h3>"断网必须活着清单"驱动离线设计</h3>
+  <p>离线自治的正确打开方式不是"全都要离线"，而是<strong>把断网当设计工况列清单</strong>：数采与本地缓存（必须活，数据不丢、恢复后带原始时间戳补传——0075 的缓冲纪律）、本地告警与安全联动（必须活）、上云与报表（可等）。每项标注"断网 48 小时"的验收标准——这比"支持边缘自治"的厂商宣传词可测试得多。KubeEdge 的 SQLite 元数据与 EdgeX 的本地规则引擎分别覆盖清单里"应用活"与"数据活"两半。</p>
+
+  <h3>边缘网络三件套</h3>
+  <ul>
+    <li><strong>EdgeMesh</strong>（KubeEdge 可选数据面组件）：边缘节点常在不同子网/NAT 后，标准 Service 发现失效；EdgeMesh 每节点一个 Agent，内置轻量 DNS + LibP2P 隧道（打洞失败走云端中继），跨子网服务互通。同局域网内 Pod 互通仍走 CNI。</li>
+    <li><strong>CNI 边界纪律</strong>：KubeEdge 只管控制面通道，Pod 数据面网络仍需 CNI 插件——云上 CNI 的 DaemonSet 默认不会调度到边缘节点，要么加容忍，要么像 Cilium 官方脚本那样显式排除边缘节点（CNI agent 在边缘通过 MetaManager 的本地 API 代理取元数据，弱网也能自配置）。</li>
+    <li><strong>CloudStream 隧道</strong>：kubectl logs/exec 到边缘 Pod 走云边隧道（端口 10003），否则排障要登录门店跳板——把 0074 的排障纪律延伸到边缘。</li>
+  </ul>
+
+  <h3>升级的 OT 语义：谁说了算</h3>
+  <p>云原生默认"云端滚动升级全自动"；但边缘是生产现场——加油站的支付应用、车间的数采 Agent，升级窗口要现场确认。KubeEdge v1.22 的 <strong>hold/release 机制</strong>正为此生：云端给 Deployment 打 <code>edge.kubeedge.io/hold-upgrade: "true"</code> 注解，边缘暂缓执行更新，<strong>边缘管理员本地 <code>keadm ctl unhold-upgrade</code> 批准后才生效</strong>——升级决定权从"云端推送"变成"现场批准"。叠加 0064 讲过的批次灰度（验证批→1%→10%→全量），边缘发版才同时满足工程节奏与生产安全。EdgeX 侧同理：微服务化让设备服务可以单独升级（换网关上的 Modbus 设备服务不动核心服务），这是微服务红利在边缘的直接兑现。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三段真实可跑的配置</h2>
+
+  <h3>第一段：keadm 三步纳管一个边缘节点</h3>
+  <div class="codeblock">
+<pre><code># 云端初始化（生成 token，暴露 10000~10004 端口）
+keadm init --kubeedge-version=1.22.0 --advertise-address=&lt;云端公网IP&gt;
+
+# 边缘节点加入（keadm 会装好 EdgeCore 与本地 MQTT）
+keadm join --cloudcore-ipport=&lt;云端公网IP&gt;:10000 \
+  --edgenode-name=store-sh-0421 --token=&lt;token&gt;
+
+# 云端验证：边缘节点 Ready，照常 kubectl 管理边缘应用
+kubectl get nodes -l node-role.kubernetes.io/edge
+# NAME           STATUS   ROLES   AGE
+# store-sh-0421  Ready    edge    5m</code></pre>
+  </div>
+  <p class="code-note">端口分工要记牢：10000 WebSocket 通道（10001 QUIC 备选，弱网更优）、10002 证书签发、10003 CloudStream（kubectl 隧道）、10004 EdgeMesh 隧道——防火墙白名单按这五个开，边缘出云只此一路（呼应 0075 的 OT/IT 白名单纪律）。</p>
+
+  <h3>第二段：hold/release——升级批准制落地</h3>
+  <div class="codeblock">
+<pre><code># 云端发布新版本，但门店现场忙时先"挂起"
+kubectl annotate deploy video-analyzer \
+  edge.kubeedge.io/hold-upgrade="true" --overwrite
+# 边缘暂缓更新，应用继续跑旧版本
+
+# 现场确认窗口（如深夜闭店后），边缘管理员批准
+keadm ctl unhold-upgrade pod --edgenode-name store-sh-0421
+# 该节点的更新才被放行；批次灰度 = 按节点分批批准</code></pre>
+  </div>
+
+  <h3>第三段：EdgeX + eKuiper——断网也活着的本地规则</h3>
+  <div class="codeblock">
+<pre><code># device profile（YAML 节选）：点位与读写权限，接入新设备不改代码
+deviceResources:
+  - name: Temperature
+    properties: { readWrite: R, type: Float32 }
+    attributes: { instance: "hold1", profile: "temperature" }
+
+# eKuiper 边缘规则：温度超阈值本地告警（SQL，断云照跑）
+SELECT temperature, deviceName FROM demoStream
+WHERE temperature &gt; 30</code></pre>
+  </div>
+  <p class="code-note">EdgeX 4.0 最小部署建议约 1GB 内存/3GB 磁盘（完整全家桶）；跑在 KubeEdge 管理的节点上时，把 EdgeX 各服务做成 Deployment/DaemonSet，升级走容器镜像而非手工替换——<strong>数据管道自己也被"应用化"了</strong>，这正是两框架叠加的收益。</p>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>裸 K8s 在边缘翻车的三笔账：</strong>kubelet 常驻 300~500MB、失联约 40 秒 NotReady + 5 分钟驱逐、断网重启无法本地恢复——集中式控制面的"节点常在线、网络可靠、控制面可达"三假设在边缘全不成立。</li>
+    <li><strong>KubeEdge 的三板斧：</strong>CloudHub↔EdgeHub 消息通道（确认重传）+ MetaManager 元数据下沉 SQLite（断电重启本地拉起 Pod）+ Edged 裁剪版 kubelet（256MB 级起步）；单 CloudCore 默认带 1000 边缘节点。</li>
+    <li><strong>EdgeX 管的是数据管道：</strong>四层微服务（设备服务/核心服务/支持服务/应用服务）+ Device Profile + eKuiper 本地规则——断云期间采集与告警照跑，接入新设备改配置不改代码。</li>
+    <li><strong>裁决线：</strong>管理对象是应用选 KubeEdge，是数据选 EdgeX，两者都重就叠加（EdgeX 跑在 KubeEdge 节点上）——坐标系不同，不是竞品。</li>
+    <li><strong>升级的 OT 语义：</strong>v1.22 hold/release 把升级决定权从云端推送改为现场批准制；叠加批次灰度（0064 的纪律），边缘发版才安全。</li>
+    <li><strong>离线设计用"断网 48 小时必须活着清单"验收</strong>，别信"支持边缘自治"的宣传词——每项写可测试标准（数据不丢、补传带原始时间戳、本地告警延时上限）。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：全国 500 座加油站的边缘改造——每站一台工控机跑视频分析与油罐数采，该怎么选边缘框架？断网与发版怎么设计？</summary>
+    <div class="details-body">
+      <p>背景：你是集团能源零售板块的架构师。项目要给全国 500 座加油站做边缘改造：每站一台工控机（4GB 内存），跑两个负载——加油区视频分析（容器化 AI 应用，月度迭代）与油罐液位/温度数采（Modbus 为主，数据进集团时序库，本地要超温告警）。站点网络是 4G 专线，断网 48 小时是改造期间的现实工况。评审会上有三种声音：直接上 KubeEdge 全家桶；只装 EdgeX 管数据；两个都上。三问：<strong>① 单站只有一台节点、无跨节点调度需求——这还需要 K8s 系的边缘编排吗？三种方案怎么裁决？② 断网 48 小时的离线设计怎么验收？"必须活着清单"怎么列？③ 全站 500 个节点月度发版，怎么把发布工程做得既灰度安全又不依赖每站人工批准？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 单节点不等于不需要编排——按"管理半径"而非"调度需求"裁决。</strong>500 台异构分布节点、月度发版、4G 弱网，这三个条件让"管理半径"爆炸：即使单站无跨节点调度，云端需要的是<strong>把应用声明式下发到 500 个位置、弱网最终一致、断网期间业务不停</strong>——这正是 KubeEdge 的射程（它的价值在管理平面，不在调度平面）。逐项裁决：纯 KubeEdge 方案——视频分析负载没问题，但 Modus 数采要自己写 Mapper 或容器化自研 Agent，南向协议生态要重建；纯 EdgeX 方案——数采与本地告警（eKuiper）完美承接，但视频分析的月度迭代、配置下发、断网期间的版本管理回到"脚本+SSH"老路，01 节翻车二复发。<strong>正解是叠加：KubeEdge 管节点与应用（视频分析 Deployment + EdgeX 全家桶都容器化部署），EdgeX 管数据管道（Modbus 设备服务 + eKuiper 超温告警 + 北向导出）</strong>。4GB 内存要精打细算：EdgeX 按需裁剪（不装的通知/调度服务可以不启）、KubeEdge 边缘组件 256MB 级，视频分析模型是内存大头——超了就上 8GB 机型或砍分析帧率，<strong>容量账在选型时就算，不在上线后补</strong>。</p>
+      <p><strong>② "断网 48 小时必须活着清单"按业务后果分级，每项带可测试验收。</strong>第一级（数据不丢）：Modbus 数采与本地缓冲必须活——验收 = 断网 48 小时后恢复，补传数据带原始采集时间戳入库（0075 的缓冲纪律），缓冲区容量按 48h × 采集速率设计（液位 5 分钟一条量很小，视频原始流不留只留事件）。第二级（本地闭环）：超温告警必须活——验收 = 断网期间注入超温模拟信号，本地声光/关阀联动在 N 秒内触发（eKuiper 本地规则，不经云端）。第三级（可等）：上云导出、报表、远程查看。KubeEdge 在这清单里的角色是"第一二级的载体自身也要活"：断电重启后 EdgeX 容器从本地 SQLite 元数据拉起，不需要云在场——验收 = 拔电再上电，5 分钟内数采恢复。这份清单就是采购谈判与验收测试的合同正文。</p>
+      <p><strong>③ 发布工程 = 批次灰度 + hold/release 只留给"危险变更"，不做每站人工。</strong>全量人工批准 500 站是灾难（操作成本高且批准质量随机）。设计成三层：默认路径走云端批次灰度——验证批（内部测试站 5~10 座）→ 观察指标（崩溃率/推理延迟/告警误报率，对照 0074 的探针纪律）→ 10% → 50% → 全量，每批间隔至少一个营业日；<strong>hold/release 批准制只对两类变更启用</strong>——涉及支付/安全联动的变更、与现场施工窗口耦合的变更，由站长在营业空闲时段批准（keadm ctl 一次命令）；回滚半径 = Deployment 的 rollout undo 在云端生效（镜像不变回滚配置秒级，镜像回滚走上一 tag 缓存——注意 0074 的镜像拉取级联教训：边缘节点要保留上一版本镜像缓存，别配 imagePullPolicy: Always 只信云端仓库）。月度节奏固化后，发版从 8 小时脚本变成"一次提交 + 分批合并"，值班人力从操作者变成观察者。</p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://kubeedge.io/zh/docs/" target="_blank" rel="noopener">KubeEdge 官方文档</a>（云边架构、EdgeCore/CloudCore 组件、边缘自治机制、keadm 部署一手出处）；配套 <a href="https://kubeedge.io/zh/blog/" target="_blank" rel="noopener">KubeEdge 官方博客</a>（v1.22 release notes：hold/release 机制与 C 版 Mapper）。</p>
+    <p>延伸：EdgeX Foundry 官方 4.0 Odesa 发布说明（LTS 至 2027-03、PostgreSQL/OpenBao/Core Keeper/MQTT 总线迁移）、EdgeX 官方文档（Device Profile/eKuiper）、EdgeMesh GitHub 仓库、KubeEdge《CNI Plugins and Edge Networking Boundary》、CNCF KubeEdge 毕业公告（业界最大规模云边协同高速公路收费站等行业项目）。系列内：<a href="0075-industrial-protocol-gateway.html">0075 工业协议接入</a>（本期南向设备的协议侧前置）、<a href="0045-mqtt-emqx-cluster.html">0045 MQTT 与 EMQX 集群</a>（EdgeX 北向导出的 Broker 侧承接）、<a href="0046-iot-long-connection-gateway.html">0046 长连接网关</a>（IP 侧设备接入对照）、<a href="0064-iot-device-identity-ota-security.html">0064 设备身份与 OTA</a>（批次灰度与升级纪律）、<a href="0074-k8s-troubleshooting.html">0074 K8s 排障实战</a>（镜像拉取级联与探针纪律在边缘的复用）、<a href="0073-k8s-operator-pattern.html">0073 Operator 模式</a>（供应链治理互为镜像）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0075-industrial-protocol-gateway.html">← 上一期：工业协议接入</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 76 期 · 物联网系列 · 下期回十类技术栈循环（AI 大模型应用 B 位，候选按 NOTES AI 清单未讲项取）</p>
+  <p>📡 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
