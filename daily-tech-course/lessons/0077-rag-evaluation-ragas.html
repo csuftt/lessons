@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · RAG 评测：RAGAS 四指标与 LLM 裁判的信任边界 | 2026-12-13</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0077</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0076-edge-computing-kubeedge-edgex.html">上一期：边缘计算框架选型</a> · <a href="https://www.bilibili.com/video/BV1LLCSztEnU" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">AI 大模型应用 B 位 · AI 平台系列第 8 讲（RAG 评测篇；0076 预告的十类循环 AI 位）</p>
+  <h1>RAG 评测：RAGAS 四指标与 LLM 裁判的信任边界</h1>
+  <p class="subtitle">RAG 系统上线容易，回答"变好了还是变坏了"难。自动评测给了你四个数，但这四个数本身也是一个 LLM 给的——它有立场偏好、有自恋倾向、还会被换位置就改判。<strong>这一讲从一次"评测分数很好、用户还在投诉"的翻车讲起：RAGAS 四指标分别惩罚什么失败、分数怎么读、裁判偏差怎么治，以及评测驱动开发（E-DD）怎样让"改提示词"从玄学变成回归测试。</strong></p>
+  <div class="lesson-meta">
+    <span class="tag cat">🤖 AI 大模型应用</span>
+    <span class="tag-date">📅 2026-12-13 · 第 77 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：分数一路向右，投诉一路向上</h2>
+
+  <h3>剧本：一套"评测分数漂亮"的法规问答系统</h3>
+  <p>某法律科技团队做法规问答 RAG：几千份法规与判例入库，向量化 + 混合检索 + 重排，前端带引用。上线后每周跑一次自动评测，看板上四个数：忠实度 0.91、答案相关性 0.87、上下文精确率 0.83、召回率 0.85——按多数团队的标准，这是一张健康的成绩单。但季度复盘时拉出用户数据：引用错误率的人工抽检是 9%，法务用户的有效投诉 27 起，最典型的一类问题用户在灰度问卷里写得很直白：<strong>"回答显得有依据，引用也真实存在，但引用的内容支撑不了那个结论。"</strong>评测分数与用户体验的反差，正是这一讲要拆的账。</p>
+
+  <h3>为什么四个绿的数字抓不住这类问题</h3>
+  <p>复盘发现三类"分数看不见"的病灶：<strong>① 接缝失败</strong>——检索把正确文档排在第 4 位，重排后又把它挤到第 6，最终进上下文窗口的是一份"主题相近但版本旧"的政策文件；每一层各自都"分数正常"，坏在层与层之间。生产 RAG 系统的分析口径里，<strong>47%~67% 的查询中生成器没有充分利用排位最高的检索文档，检索准确率只能解释输出质量方差的约六成</strong>，剩下四成取决于上下文利用率——这正是接缝地带。<strong>② 静默失败</strong>——分数低于阈值会报警，但"引用存在却支撑不了结论"这类失败在四个指标里都能拿到体面分数，<strong>它不是低分样本，是指标盲区样本</strong>。<strong>③ 裁判偏差</strong>——评测用的裁判模型与被评测系统同源（都是同一家的模型），自恋偏好让分数系统性偏高；这层偏差不修，阈值定得再精确也是拿一把偏的尺子画直线。</p>
+
+  <div class="callout">
+    <span class="callout-title">一句话定位</span>
+    <p><strong>评测不是给 RAG 打分，是给"你对 RAG 的信任"打分。RAGAS 四指标把"好不好"拆成四个可归因的问题（检索漏没漏、噪声多不多、答案忠实不忠实、切题不切题），让你能说"差在哪一层"；而 LLM 裁判自己也是被测系统——先校准裁判，再相信分数。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：四指标与裁判，各自在测什么</h2>
+
+  <h3>两个阶段的失败，四把尺子</h3>
+  <p>RAG 的失败分两段：<strong>检索段</strong>（要的没捞回来、捞回来的全是噪声）与<strong>生成段</strong>（捞回来好的却答歪了）。RAGAS（Retrieval Augmented Generation Assessment，2023 年开源，当前 v0.4.x）把两段拆成四个指标——前两把量生成，后两把量检索：</p>
+  <ul>
+    <li><strong>忠实度 Faithfulness</strong>：把答案拆成一条条独立声明，逐条验证能否被检索上下文支撑——<strong>支撑数 ÷ 声明总数</strong>。它抓幻觉引用，但抓不住"引用真实存在却支撑不了结论"。</li>
+    <li><strong>答案相关性 Answer Relevancy</strong>：从答案逆向生成几个问题，与原问题算嵌入相似度——惩罚跑题与堆砌。它测"答没答对题"，不测"答得对不对"。</li>
+    <li><strong>上下文精确率 Context Precision</strong>：检索回来的片段里，相关的排位靠不靠前——惩罚噪声淹没真证据。</li>
+    <li><strong>上下文召回率 Context Recall</strong>：参考答案里的要点，多少能在检索上下文中找到——抓"库里明明有却没捞回来"。它需要人工写的参考答案。</li>
+  </ul>
+  <p>四把尺子把"RAG 效果差"翻译成四类可归因的失败：低召回=检索漏了（调切块、调向量、加混合检索），低精确=噪声多（加重排、加过滤），低忠实=生成段胡说（压 prompt、加出站校验），低相关=答非所问（多半是问题改写或路由的锅）。<strong>归因到层，是这四个数真正的价值——均值 0.8 没有任何工程含义。</strong></p>
+  <p class="code-note">可信度口径：RAGAS 与人类标注的一致性——忠实度约 0.95、答案相关性约 0.78、上下文相关性约 0.70。注意这组数字的含义：<strong>量"支撑"关系的指标裁判得最准，量"相关"的指标人评分歧本身就大</strong>，别对后两者的小数点后两位做文章。</p>
+
+  <h3>裁判是个有立场的测量仪器</h3>
+  <p>四个指标全靠 LLM-as-a-Judge（用一个模型当裁判给另一个模型的输出打分）。Zheng et al.（NeurIPS 2023，MT-Bench 研究）给这个方法定了调：<strong>强裁判与人的一致率约 80%——与人类评委互相之间的一致率相当</strong>，可用；但偏差是系统性的，不会因样本量大而摊薄。四类要防的偏差：位置偏差（候选顺序换了判罚就变）、冗长偏差（爱长答案，与质量无关）、自我增强（偏爱长得像自己写的答案——<strong>裁判与被测系统同源时，评审结构性地倾向于放行</strong>）、能力上限（裁判做不了的题也判不了）。另有综述框架梳理过十二类裁判偏差，思路同源：先当仪器校准，再当评委用。治理三件套：<strong>裁判换家族</strong>（评测裁判与被测系统不同源，这是选型层面的硬约束）、<strong>位置随机化</strong>（做 A/B 对比时交换候选顺序跑两遍，判罚跟着位置走就说明该判无效）、<strong>人评锚点</strong>（留一小批人工标注样本，定期测裁判-人一致率，防裁判随版本漂移）。</p>
+
+  <div class="card-tip">
+    <p><strong>裁判成本与可靠性的一个反直觉结论（PoLL，多裁判面板）：</strong>三个来自不同家族的小模型投票，比一个 GPT-4 级大裁判与人评的一致率更高、自恋偏差更小，成本还低 7 倍以上——<strong>评测的可靠性来自家族多样性，不来自单个裁判的段位</strong>。这和后端治理里"三副本仲裁比单点权威可靠"是同一条架构原则。</p>
+  </div>
+</section>
+
+<!-- ================= 03 架构设计 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：评测驱动开发的四件基建</h2>
+
+  <h3>基建一：黄金集——50 条起步，比一万条更有用</h3>
+  <p>评测的地基是黄金集（golden set）：问题、标准答案（reference）、可选的参考上下文。行业实践口径是<strong>50~200 条起步</strong>，覆盖任务的真实分布（简单事实题、多跳题、边界题、库里没有答案的题各占多少，按线上真实流量分布配比）。三条纪律：<strong>冻结版本</strong>（黄金集进 Git，改要留痕——它是你的"米原器"，天天换的尺子量不出趋势）；<strong>必须含"库里没答案"的负样本</strong>（只放有答案的题，忠实度和拒答能力永远测不出来，0071 讲过的"评测制度奖励瞎猜"在这里落地）；<strong>标注成本预算</strong>（50 条人写参考答案约一天工作量，一次投入长期复用，别追求一次到位，先跑起来再滚动补）。</p>
+
+  <h3>基建二：CI 门槛——评测是回归测试，不是周报</h3>
+  <p>评测跑在 CI 里才有牙齿：改了切块策略、换了 embedding 模型、调了 prompt——PR 触发评测，四指标均值低于门槛就阻断合并。<strong>门槛的两层设计：</strong>均值门槛（如忠实度 ≥ 0.85、召回 ≥ 0.80，按业务风险分级——金融法规类建议忠实度门槛 0.90 起）+ 单样本硬失败（均值会掩盖单点崩坏：任何一条样本忠实度低于 0.5 直接 fail，不看均值）。评测配置要钉死：裁判模型与版本、prompt、温度=0（裁判要的是可复现，不是创造力）——<strong>这三样任何一样变了，历史分数全部失去可比性</strong>（0069 讲过 OTel 语义约定的"数据可比性"问题，这里同构）。</p>
+
+  <h3>基建三：分层归因——把"分数掉了"翻译成"哪层坏了"</h3>
+  <ol class="steps">
+    <li><strong>先看召回与精确：</strong>召回掉 → 检索层问题（查切块边界、embedding 模型、top-k 与召回配比）；精确掉 → 噪声变多（查重排、查源头数据污染）。</li>
+    <li><strong>再看忠实与相关：</strong>检索指标健康而忠实掉 → 生成层问题（查 prompt 指令、上下文长度挤压）；相关掉而其他健康 → 查问题改写与意图路由。</li>
+    <li><strong>分数全绿但用户投诉：</strong>别急着调参——先怀疑裁判（同源自恋？）与盲区（引用真实性在四指标视野之外），把投诉样本回流成黄金集的失败案例，让下一轮评测能看见它。</li>
+  </ol>
+
+  <h3>基建四：线上闭环——抽检是裁判的校准器</h3>
+  <p>离线评测防回归，线上抽检防漂移：按 5% 抽线上真实问答做人评（或半自动人评），定期对齐"线上人工判断"与"离线自动分数"的一致率——一致率掉下来，说明裁判模型悄悄漂了或用户问题分布变了，黄金集该更新了。<strong>评测体系的完整闭环 = 黄金集（米原器）→ CI 门槛（回归防线）→ 抽检校准（防漂移）</strong>，三件缺一，分数就会从"工程依据"退化成"心理安慰"。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三段能落地的骨架</h2>
+
+  <h3>实战一：黄金集与 CI 评测门槛（RAGAS v0.4 collections API）</h3>
+  <pre class="codeblock"><code>from ragas.dataset_schema import SingleTurnSample   # v0.4：字段 reference 取代 ground_truths
+from ragas.llms import llm_factory
+from ragas.metrics.collections import (
+    Faithfulness, AnswerRelevancy, ContextPrecision, ContextRecall)
+
+judge_llm = llm_factory("gpt-4o", temperature=0)   # 裁判钉死：模型+版本+prompt+温度全进配置
+
+samples = [SingleTurnSample(
+    user_input="2026 年增值税小规模纳税人免征标准是多少？",
+    response=answer, retrieved_contexts=chunks,   # 线上管道真实召回
+    reference="月销售额 10 万元以下免征增值税...")  # 人写的参考答案，黄金集进 Git 冻结版本
+    # ... 其余 49~199 条，按线上流量分布配比（含"库里没答案"的负样本）
+]
+
+results = experiment(samples, metrics=[Faithfulness(), AnswerRelevancy(),
+                                       ContextPrecision(), ContextRecall()],
+                     llm=judge_llm)
+assert results.aggregate("faithfulness") >= 0.85      # 均值门槛（法规场景建议 0.90 起）
+assert all(s >= 0.5 for s in results.per_sample("faithfulness"))  # 单样本硬失败</code></pre>
+  <p>两个易踩的坑：v0.3 → v0.4 迁移把 <code>evaluate()</code> 换成了 experiment 化架构（collections API），字段从 <code>ground_truths</code> 改名为 <code>reference</code>，老脚本会静默跑错；黄金集与评测配置（裁判模型、温度、prompt 版本）一起进 Git——<strong>能复现的分数才是资产，不能复现的分数是装饰</strong>。</p>
+
+  <h3>实战二：裁判校准——位置随机化与自恋检测</h3>
+  <pre class="codeblock"><code>import random
+
+def pairwise_judge(judge, q, ans_a, ans_b):          # A/B 对比裁判
+    verdict = judge(f"问题：{q}\n答案A：{ans_a}\n答案B：{ans_b}\n哪个更好？")
+    return "a" if "A" in verdict else "b"
+
+def calibrated_pairwise(judge, q, ans_a, ans_b):
+    v1 = pairwise_judge(judge, q, ans_a, ans_b)      # 正序跑一遍
+    v2 = pairwise_judge(judge, q, ans_b, ans_a)      # 交换位置再跑一遍
+    if {v1, v2} == {"a", "b"}:
+        return "inconsistent"                        # 判罚跟着位置走 → 该判无效
+    return v1                                        # 两遍同判才采信
+
+# 自恋检测：拿裁判自己家族的答案 vs 其他家族的答案做对称评测，
+# 若裁判家族胜率显著高于人评给出的胜率 → 换家族当裁判（选型层硬约束）</code></pre>
+  <p>位置互换是<strong>最便宜的偏差控制</strong>：判罚随位置翻转的样本自动标记无效，等价于把裁判的噪声过滤掉再聚合。自恋检测每季度跑一次即可——裁判模型升版、被测系统换模型，都是触发重跑的事件。</p>
+
+  <h3>实战三：失败分类看板——让投诉回流评测集</h3>
+  <p>抽检与投诉不打标签就是白白流走的信号。给每条失败样本打四类标签（<strong>检索没召回 / 召回了但排位被挤掉 / 生成忽略或曲解上下文 / 引用与结论不匹配</strong>），只跑两周，你就知道下一笔优化预算该花在哪层。上面的"接缝失败"（答案在库里，重排把它挤出了窗口）在失败分类里是第二类——这是<strong>换更大的模型救不了、调重排策略一星期见效</strong>的问题；而"引用真实但支撑不了结论"是第四类，要靠 0071 的出站验证层兜底，不是评测指标能治的病。<strong>失败分类的分布，比四个均值更能告诉你钱该花哪。</strong></p>
+
+  <div class="note">
+    <p><strong>成本与容量的两笔账：</strong>评测成本账——四指标跑一条样本约 6~10 次裁判调用（忠实度的声明拆解+逐条验证最贵），100 条黄金集一轮评测约几百次调用，用小模型面板（PoLL 思路）能把成本再压一个量级，CI 里跑得起才有回归测试的意义；盲区账——<strong>四指标测的是"答案与上下文的关系"，不测"上下文与世界的关系"</strong>（知识库里本身是错的旧文档，四指标全绿），版本治理与源数据质量是评测的前置条件，别指望裁判替你管数据新鲜度。</p>
+  </div>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>评测的可归因性比分数高低重要：</strong>RAGAS 四指标的价值不是"0.85 好看"，而是把失败翻译成"检索漏了/噪声多了/生成胡说了/答非所问"四类层定位——均值没有任何工程含义，分层归因才有。</li>
+    <li><strong>裁判是被测系统的一部分：</strong>LLM-as-a-Judge 与人评一致率约 80%（与人之间的互相一致率相当），但偏差是系统性的——同源自恋、位置偏差、冗长偏差不会因样本量大而摊薄。裁判换家族、位置随机化、人评锚点三件套缺一不可。</li>
+    <li><strong>评测分数好但用户投诉，先怀疑裁判和盲区，再怀疑参数：</strong>接缝失败（检索到却没被利用，占查询的 47%~67%）与"引用真实但支撑不了结论"都在四指标视野之外——把投诉样本回流黄金集，是让分数重新对齐体验的唯一路径。</li>
+    <li><strong>评测驱动开发的三件基建：</strong>黄金集（50~200 条、冻结版本、含负样本）+ CI 门槛（均值门槛 + 单样本硬失败，裁判配置钉死）+ 线上抽检（5% 人评对齐裁判防漂移）。三件缺一，分数从工程依据退化成心理安慰。</li>
+    <li><strong>多裁判面板的反直觉结论：</strong>三个不同家族的小模型投票，比一个 GPT-4 级大裁判更准、更便宜（低 7 倍）——评测的可靠性来自家族多样性，不来自单裁判段位，与"三副本仲裁"同一架构原则。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：法务法规问答 RAG 上线三个月，评测全绿但用户投诉不断，CEO 问"指标说好，为什么用户说差"——你如何回答，又如何治理？</summary>
+    <div class="details-body">
+      <p>背景：你就是 01 节那家法律科技公司的架构师。当前评测：忠实度 0.91 / 相关性 0.87 / 精确率 0.83 / 召回率 0.85；人工抽检引用错误率 9%，季度有效投诉 27 起。三问：<strong>① 给 CEO 的答案怎么组织——"指标说好用户说差"这个矛盾，架构师怎么用两三句话说清？② 治理分几步走、每步验收什么？③ 长期机制怎么建，才能让"评测分数"与"用户满意"不再分道扬镳？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 给 CEO 的回答框架：承认这不是矛盾，是两类测量仪器的量程差异。</strong>可以这样说："我们的评测量的是'答案有没有忠实于检索到的资料'，用户的投诉是'资料本身撑不起这个结论'——前者我们有仪器在量，后者在仪器量程之外。投诉样本里最大的一类（引用真实存在但内容撑不住结论）恰好落在四个指标的盲区；另外生产系统数据显示 47%~67% 的查询里，模型并没有充分利用排位最高的检索结果——检索质量只解释了大约六成的输出差异。所以不是用户错、也不是指标假，是我们只装了四块仪表，第五块（引用-结论支撑性）和第六块（上下文利用率）还没装。三个月内装上，让投诉能被分数提前看见。"<strong>这个回答的关键技术决策是把矛盾定义为可测量的缺口而不是人的问题</strong>——CEO 拿到的是一份补仪表的工程计划，不是一份辩解。</p>
+      <p><strong>② 治理四步走，每步有硬验收：</strong>第一步（第 1~2 周）投诉归因：把 27 起投诉按四类失败标签（检索没召回/召回了被挤掉/生成曲解/引用不撑结论）人工分桶——验收=每起投诉有归因、四桶分布出炉（这份分布就是后续所有预算的裁决依据）；同时检查裁判配置，若评测裁判与被测系统同家族，立刻换家族并重跑基线（验收=新旧裁判分数差值有记录，0.91 的"同源水分"被量化）。第二步（第 3~6 周）盲区补测：第五块仪表落地——引用支撑性检测（对每条"答案声明-引用对"做 NLI 级判定，直接复用 0071 的出站验证层而非新造轮子），加进 CI 与线上抽检（验收=引用错误率从抽检发现变为 CI 阻断项）。第三步（第 2 个月）回流与重建：27 起投诉样本 + 抽检失败样本全部回流黄金集（黄金集从 50 条扩到 80~120 条，版本 v2 冻结），重设门槛——忠实度均值门槛提到 0.90（法规场景）、新增引用支撑性 ≥ 0.85、单样本硬失败线 0.5（验收=CI 里这套门槛跑通首个 PR）。第四步（第 3 个月）防漂移闭环：5% 线上抽检人评、季度裁判-人评一致率复测、裁判模型升版即触发基线重跑（验收=一致率 ≥ 0.8 且有趋势曲线，漂移可被报警而非靠投诉发现）。<strong>顺序上的关键决策：先归因再动刀——不先分桶就调参，等于拿四个均值当导航，改了也不知道改好了没有。</strong></p>
+      <p><strong>③ 长期机制的本质是把"用户说差"变成评测集的输入事件：</strong>三个常设触点——客服/法务用户的每一起有效投诉自动进"待回流池"（人工确认后打标进黄金集，黄金集按季度滚动扩容，保持线上流量分布的代表性）；线上抽检的 5% 人评不只是打分，同时做失败分类，分布变化（某类失败占比突变）自动触发归因调查；评测体系自身纳入治理——裁判家族、黄金集版本、门槛、一致率四样东西有 owner、有变更记录、有季度 review，像管数据库 schema 变更一样管评测的"米原器"。<strong>一句话总结：分数与体验分道扬镳的根因，从来不是指标设计得不好，而是体验变化没有回流成指标的输入——把回流做成制度，分数才始终是体验的先行指标而不是事后辩解。</strong></p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://docs.ragas.io/" target="_blank" rel="noopener">RAGAS 官方文档</a>（docs.ragas.io·四指标定义与计算原理、v0.4 collections/experiment 架构、迁移指南一手出处，RESOURCES.md AI 段）。</p>
+    <p>延伸：RAGAS 论文《RAGAS: Automated Evaluation of RAG》（arXiv:2309.15217）、Zheng et al.《Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena》（NeurIPS 2023·裁判一致率与四类偏差）、Verga et al.《Replacing Judges with Juries: PoLL 多裁判面板》（arXiv:2404.18796）、生产 RAG 失败模式综述（接缝失败与上下文利用率数据）、<a href="0025-rag-retrieval-augmented-generation.html">0025 RAG</a>（被评测的系统本体）、<a href="0026-embedding-vector-store.html">0026 Embedding 与向量库</a>（检索段指标的测量对象）、<a href="0071-hallucination-guardrails.html">0071 幻觉治理</a>（引用支撑性检测=其出站验证层）、<a href="0060-model-routing-token-cost-governance.html">0060 多模型路由</a>（裁判面板的成本治理同源）、<a href="0069-opentelemetry-observability.html">0069 OTel</a>（可复现性与数据可比性同构）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0076-edge-computing-kubeedge-edgex.html">← 上一期：边缘计算框架选型</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 77 期 · AI 大模型应用系列 · 下期预告：AI 大模型应用 B 位连讲</p>
+  <p>🤖 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
