@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>每日10分钟微课程 · AI 可观测性与成本追踪：给每次生成装上计价器和黑匣子 | 2026-12-18</title>
+<link rel="stylesheet" href="../assets/daily.css">
+</head>
+<body>
+
+<header class="lesson-head">
+  <span class="num">DAILY TECH COURSE · 0078</span>
+  <span><a href="../index.html">课程目录</a> · <a href="0077-rag-evaluation-ragas.html">上一期：RAG 评测与 LLM 裁判</a> · <a href="https://www.bilibili.com/video/BV1EzUhzoEBd" target="_blank" rel="noopener">▶ B站视频版</a></span>
+</header>
+
+<div class="hero">
+  <p class="issue">AI 大模型应用 B 位 · AI 平台系列第 9 讲（可观测性与成本篇；AI 线连 2 期第 2 期）</p>
+  <h1>AI 可观测性与成本追踪：给每次生成装上计价器和黑匣子</h1>
+  <p class="subtitle">LLM 应用出了事，传统 APM 只告诉你"接口变慢了"，却答不出"哪一步的检索偏了、哪个提示词版本让账单翻倍、哪一通会话该退钱"。<strong>这一讲从一次账单高出测算三成、故障查了两周的翻车讲起：LLM 应用为什么必须换一套语义级观测数据模型、成本为什么总对不上账、以及怎样把线上每一次生成变成可归因、可计价、可回流评测集的账本。</strong></p>
+  <div class="lesson-meta">
+    <span class="tag cat">🤖 AI 大模型应用</span>
+    <span class="tag-date">📅 2026-12-18 · 第 78 期</span>
+    <span class="tag time">⏱ 预计阅读 12 分钟</span>
+  </div>
+</div>
+
+<!-- ================= 01 场景 ================= -->
+<section>
+  <h2><span class="sec-num">01</span>场景：账单比测算高三成，故障查了两周</h2>
+
+  <h3>剧本：只按 API Key 记账的客服 Agent</h3>
+  <p>某电商的智能客服 Agent 上线三个月：一次用户请求会走意图识别、两次检索、重排、一次带工具调用的生成，偶尔还要重试。月度账单出来比立项时的测算高出 30%~40%，财务问"多出来的钱花在哪个功能、哪类用户、哪次改动上"，团队手里只有网关按 API Key 汇总的调用次数和总 token 数——<strong>能答出"一共花了多少"，答不出"谁花的、值不值"</strong>。更麻烦的是同期满意度从 4.8 掉到 3.9，运维把日志、模型版本、提示词模板全翻了一遍，耗时两周仍定位不了是召回偏了还是生成策略变了，最后只能整体回滚：既没定位根因，也把一周内其他有效改动一起赔了进去。</p>
+
+  <h3>这不是个别团队的手艺问题</h3>
+  <p>两份 2026 年的行业调查把这道鸿沟量得很清楚。Splunk/Cisco《2026 可观测性现状报告》调查十个国家 2050 名 IT 运维与工程人员：<strong>87% 把监控 AI 列为优先事项，但 56% 无法有效衡量大模型响应质量，55% 无法掌控 AI 成本，60% 认为"意外账单暴增"比"日常高成本"更难受</strong>；还有 <strong>57% 表示遥测数据本身的成本已经超过被监控基础设施的成本</strong>。另一边 LangChain 2026 调查（1340 人）：57.3% 的团队已有 Agent 在生产，89% 声称有某种可观测性、71.5% 有完整链路追踪，但只有 52.4% 做离线评测、37.3% 做在线评测。<strong>"看得见"和"判断好坏"之间，隔着几乎一倍的落差</strong>——装了追踪不等于有证据链。</p>
+
+  <div class="callout">
+    <span class="callout-title">一句话定位</span>
+    <p><strong>AI 可观测性不是给 APM 加几个大模型字段，而是给非确定性系统建一套能回放"当时到底发生了什么"的语义账本：以一次请求为 trace、以每一步推理/检索/工具为 observation、以分数为 score，再把真实用量换算成钱。没有它，成本治理靠猜、故障定位靠回滚、评测永远缺线上样本。</strong></p>
+  </div>
+</section>
+
+<!-- ================= 02 原理 ================= -->
+<section>
+  <h2><span class="sec-num">02</span>原理：语义断层、数据模型与算不准的钱</h2>
+
+  <h3>语义断层：传统 span 里没有"当时给了模型什么"</h3>
+  <p>传统 APM 的 span 记录的是技术元数据：HTTP 状态、耗时、错误码。而 LLM 应用出错时，决定性证据是<strong>语义载荷</strong>——这一轮的系统提示词、检索回来的片段、重排后的顺序、工具入参、模型实际输出、以及"为什么选了这个模型"。一个 Agent 跑了十五步工具调用，标准链路里往往只剩一段 API 耗时；用户说"答得不准"，工程师看不到对应的知识片段，也无法把反馈反查到具体某次调用。<strong>这就是为什么"检索失败"和"生成幻觉"在监控面板上长得一模一样。</strong></p>
+  <p>由此收敛出三层数据模型：<strong>trace</strong>（一次完整调用链的边界，按用户请求或任务实例切，不按批处理任务切）、<strong>observation</strong>（链内每一步：一次模型调用 generation、一次检索、一次工具执行 span、一个自定义事件）、<strong>score</strong>（挂到 trace 或 observation 上的质量分数：人评、裁判模型打分、用户点赞点踩）。Langfuse 从 v4 起把模型改成 <strong>observation 为中心</strong>：用户编号、会话编号、标签、元数据直接传播到每个 observation，而不是只挂在 trace 上——<strong>代价是冗余，收益是聚合查询不再需要昂贵的 join</strong>，这是高写入量下很典型的"用存储换算力"权衡。</p>
+
+  <h3>标准层：OTel GenAI 语义约定</h3>
+  <p>好消息是这层数据模型正在标准化。OpenTelemetry 的 GenAI 语义约定把生成式调用 span 的字段钉死：<code>gen_ai.operation.name</code>（<code>chat</code>/<code>embeddings</code>/<code>execute_tool</code>/<code>invoke_agent</code> 等）与 <code>gen_ai.provider.name</code> 为必需，<code>gen_ai.usage.input_tokens</code>、<code>gen_ai.usage.output_tokens</code> 为推荐，并区分 <code>gen_ai.request.model</code>（请求指定）与 <code>gen_ai.response.model</code>（实际应答）——<strong>路由场景下这两个值不同，正是"隐式升舱"的取证点</strong>；评测结果用 <code>gen_ai.evaluation.result</code> 事件承载，带分数与标签。规范有两条很关键的纪律：一是<strong>用量以厂商返回为准</strong>，拿不到用量时可以离线计数，但不得凭空上报；当系统同时有"实际用量"与"计费用量"时，上报计费用量。二是<strong>提示词与响应内容默认不采集</strong>，靠 <code>OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT</code> 显式开启（<code>no_content</code> 默认 / <code>span_only</code> / <code>event_only</code> / <code>span_and_event</code>），生产环境推荐把内容存到外部、span 上只留引用。语义约定本身仍在演进，各 SDK 的属性稳定性不一致，工程上要<strong>固定 instrumentation 版本，把属性映射当版本化代码，升级时检查映射</strong>。</p>
+
+  <h3>算不准的钱：账单普遍高出测算 20%~40%</h3>
+  <p>成本追踪真正的难点不是"单价乘 token 数"，而是漏项。社区里流传一个很典型的案例：<strong>同一次请求输入只有 800 token，账单却按 3200 计</strong>——拆开看是系统提示词每轮重发、多轮历史滚动、以及 SDK 默认重试叠加的结果。把常见漏项列成一张对账清单更有用：</p>
+  <div class="tbl-wrap">
+  <table>
+    <tr><th>漏项</th><th>为什么会错</th><th>量化口径</th></tr>
+    <tr><td>系统提示词重复计费</td><td>2000 token 的角色设定每轮全量重发，测算只算"用户输入+输出"</td><td>10 轮对话 = 该段被计 10 次</td></tr>
+    <tr><td>重试放大</td><td>SDK 默认重试（OpenAI 系默认 2 次即共 3 次尝试），输入按次重计</td><td>5% 失败率配 3 次重试 ≈ 用量放大 10%~15%</td></tr>
+    <tr><td>多轮上下文膨胀</td><td>第 N 轮要发送前 N−1 轮全文</td><td>单轮输入线性增长，累计输入按二次增长</td></tr>
+    <tr><td>流式中断与失败请求</td><td>部分上游按 <code>max_tokens</code> 上限或已生成部分计费；断连未必传到上游</td><td>断连"省 token"只在客户端直连且按实际生成计费时成立</td></tr>
+    <tr><td>缓存与思考 token</td><td>缓存写入/读取是两档价、扩展思考 token 常不返回给客户端</td><td>计费档位不拆，账单明细就是黑盒</td></tr>
+  </table>
+  </div>
+  <p>更隐蔽的是 <code>usage</code> 口径本身：OpenAI 系返回 <code>prompt_tokens</code>/<code>completion_tokens</code>，Anthropic 系返回 <code>input_tokens</code>/<code>output_tokens</code>；不同模型分词器不同，拿 A 家的 tokenizer 估 B 家的中文账单本身就有偏差。<strong>所以成本账的第一原则永远是"以响应里的 usage 为准，本地估算只用于事前预算"，并且每月跑一次"测算 vs 实际"的偏差分析——偏差稳定在 5% 以内，成本模型才算及格。</strong></p>
+</section>
+
+<!-- ================= 03 架构设计 ================= -->
+<section>
+  <h2><span class="sec-num">03</span>架构：三层账本与三个关键决策</h2>
+
+  <h3>决策一：埋点走标准还是走平台 SDK</h3>
+  <p>三条路线，取舍点不同：<strong>①标准路线</strong>——应用按 OTel GenAI 语义约定埋点，把 OTLP span 直接导到观测平台的 <code>/api/public/otel/v1/traces</code> 端点；对"已经有一套 OTel Collector 管线"的团队增量最小，埋点中立、换后端只改导出器配置（这正是 0069 讲的"锁定推到管道末端"）。<strong>②平台 SDK 路线</strong>——用 <code>@observe</code> 装饰符与 <code>propagate_attributes()</code>，自动做上下文传播、把用户/会话/标签打到每一步；上手最快、语义最全，代价是与平台数据模型绑定。<strong>③代理拦截路线</strong>——在网关或 SDK 包装层拦全量调用，零代码改造，但拿不到业务流程内部的检索、重排、工具步骤。<strong>裁决顺序：先看有没有既有 OTel 管线（有就走①），再看是否需要自托管与合规（要就选开源内核可自托管的平台），最后看是否绑死单一框架（绑了就用它的原生集成）。</strong>注意 Langfuse v4 起默认只导出带 <code>gen_ai.*</code> 属性或已知 LLM instrumentation scope 的 span——<strong>升级 v3→v4 若不检查过滤规则，大量 HTTP、数据库、框架内部 span 会突然消失或反过来把非 LLM 噪声灌进来，账单跟着跳</strong>，这是真实的迁移事故点。</p>
+
+  <h3>决策二：成本怎么算才对得上账单</h3>
+  <p>四件事缺一不可。<strong>其一，用量取真实值不做二次估算</strong>：从响应 <code>usage</code> 拿输入/输出 token，缓存命中单独按读取档计价，流式结束事件里若不带 usage 要明确结算口径，重试与失败调用各记一次独立 observation（不能合并到成功那次）。<strong>其二，单价表自己维护</strong>：平台通常带 models 价目配置，但自定义模型、新模型、私有化推理要自己补单价，否则成本归因永远对不上账单——这是很多团队"看板显示花了 3000，账单来了 4200"的第一嫌疑。<strong>其三，每次调用打业务标签</strong>：功能、租户、用户、会话、提示词版本、模型档位六类维度进 observation 属性，成本才可能按"哪个功能/哪次改动"归因；只按 API Key 分摊等于把账本建在错误粒度上。<strong>其四，把偏差做成指标</strong>：测算成本、看板成本、实际账单三条曲线对齐，偏差超 5% 触发查账。</p>
+  <p>容量与高可用上，自托管不是"起一个容器"：一套生产栈通常是 web + worker + Postgres（元数据）+ ClickHouse（trace/observation/score 时序高写入与聚合）+ Redis/Valkey（异步队列）+ 对象存储（原始事件与媒体）六个组件，四个有状态组件各有备份与扩容实践。开源内核按 units 计量（trace、observation、score 相加），云版 Hobby 5 万 units/30 天、Core 29 美元含 10 万 units/90 天、Pro 199 美元保留三年，超出按每 10 万 units 8 美元阶梯计价——<strong>一个多步 Agent 的每一步都算一条 observation，所以"日均 1 万次交互"和"日均 1 万 units"不是一回事，容量规划要按步骤数折算</strong>。</p>
+
+  <h3>决策三：观测数据自己也是成本与合规风险</h3>
+  <p>回到那份"57% 遥测成本超过被监控基础设施"的调查：<strong>把全量提示词与响应无脑落盘，是把自己变成最贵的数据源</strong>。三层纪律：采集层默认不采内容，需要排障时按开关临时开 <code>span_only</code>，生产推荐内容外置、span 留引用；处理层做脱敏与采样——错误链路、慢链路、单次成本超阈值的链路 100% 保留，正常流量按 1%~10% 抽，既保住失败样本又压住存储；存储层按数据分级设保留期（云版常见 30 天 / 90 天 / 3 年三档），并把"哪些字段算个人信息"写进评审清单。这与 0069 的尾部采样是同一条原则：<strong>采样不是省钱的权宜，是"错误全留、正常抽样"的信息密度设计</strong>。</p>
+
+  <h3>与既有课程的划界</h3>
+  <p>0069 OTel 讲的是通用信号模型与 Collector 管道（数据基建），本期讲的是 GenAI 语义层的数据模型与成本账；0059 AI 网关讲的是入口的策略执行（虚拟密钥、预算、保险丝），本期是给这些策略提供证据与账本；0060 多模型路由里的"每次调用记账"是路由决策的输入，本期是承载它的观测底座；0077 评测是发版前的离线仪器，本期是线上的运行时账本，并负责把低分 trace 回流成评测集输入——<strong>两者拼起来才是完整闭环：离线防回归、在线防漂移、线上样本反哺离线</strong>。</p>
+</section>
+
+<!-- ================= 04 实战 ================= -->
+<section>
+  <h2><span class="sec-num">04</span>实战：三段能落地的骨架</h2>
+
+  <h3>实战一：标准埋点 + 平台 OTLP 端点（Python，v4 写法）</h3>
+  <pre class="codeblock"><code>from langfuse import observe, propagate_attributes, get_client
+# 环境变量：OTEL_EXPORTER_OTLP_ENDPOINT=<平台>/api/public/otel/v1/traces
+# OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=span_only  # 生产默认 no_content
+
+@observe(name="support-agent")            # 根 observation，自动 OTel 上下文传播
+def answer(user_id, session_id, question):
+    with propagate_attributes(            # v4：属性打到作用域内每个 observation
+        user_id=user_id, session_id=session_id,
+        tags=["chat", "v3-prompt"], metadata={"feature": "refund-qa"}):
+        ctx = retrieve(question)          # 内部各自 @observe，自动成为子 observation
+        out = generate(ctx, question)     # OpenAI 集成自动记 usage 与模型名
+        get_client().score_current_observation(name="user-feedback", value=1.0)
+        return out</code></pre>
+  <p>三个易踩点：<code>@observe</code> 在 v4 里是<strong>根 observation 而不是 trace</strong>，别再命令式地 <code>update_current_trace()</code>；属性用 <code>propagate_attributes()</code> 才会传播到每个子步；内容采集开关默认 <code>no_content</code>，只在预发或合规存储下开 <code>span_only</code>。已埋 OTel 的应用可以不装 SDK，直接把 span 导到 OTLP 端点由平台映射成 trace/observation。</p>
+
+  <h3>实战二：成本对账骨架（把漏算项合进一次记账）</h3>
+  <pre class="codeblock"><code>PRICE = {"gpt-4o": {"in": 2.5, "out": 10.0, "cached_in": 1.25}}  # 美元/百万 token
+
+def bill(resp, feature, prompt_version, retried=False):
+    u = resp.usage                      # 以响应 usage 为准，不自己估 token
+    inp = u.prompt_tokens; cached = getattr(u, "cached_tokens", 0) or 0
+    cost = ((inp - cached) * PRICE[resp.model]["in"]
+            + cached * PRICE[resp.model]["cached_in"]
+            + u.completion_tokens * PRICE[resp.model]["out"]) / 1e6
+    record(observation_type="generation", model=resp.model,   # 与实际应答模型对齐
+           feature=feature, prompt_version=prompt_version,
+           retried=retried, input_tokens=inp, cached_tokens=cached,
+           output_tokens=u.completion_tokens, cost_usd=cost)
+    return cost
+# 每月：sum(测算) vs sum(看板) vs 账单；偏差 > 5% 查单价表与重试次数</code></pre>
+  <p>这段代码把 02 节那张漏项表变成可执行的账：缓存命中单独计价、重试以独立 observation 计入、功能与提示词版本作为归因维度、模型用 <code>resp.model</code>（实际应答模型）而不是请求时写的模型名。<strong>拿它跑一次"同一条请求跑完 vs 中途断开"的对照，就能验证自己的上游到底按实际生成还是按上限计费</strong>——社区实测三家只有一家真按实际生成算，这个结论必须自己测，不能听文档。</p>
+
+  <h3>实战三：线上—离线闭环（把低分 trace 送进评测集）</h3>
+  <pre class="codeblock"><code># 1) 采样：错误/慢/高成本全留，正常流量抽 5%
+if trace.status == "error" or trace.latency_ms > 2000 or trace.cost_usd > 0.05:
+    keep(trace, full_content=False)      # 内容外置，span 只留引用
+elif sample(0.05):
+    keep(trace, full_content=False)
+# 2) 回流：低分与投诉 trace 进"待回流池"，人工确认后打标
+for t in traces_with(score__lt=0.5):    # 与 0077 的失败分类四标签对齐
+    dataset.add(input=t.input, expected=None,
+                metadata={"trace_id": t.id, "reason": classify(t)})
+# 3) 治理：黄金集冻结版本 + CI 门槛，线上抽检 5% 人评对齐裁判</code></pre>
+  <p>这一段把 0077 的"投诉回流成黄金集"从制度变成代码：<strong>线上可观测性负责提供带 trace_id 的失败样本，离线评测负责把它变成回归用例</strong>。两周的失败分类分布，往往比四个均值更能决定优化预算往哪花——接缝失败调重排一星期见效，换更大的模型救不了。注意采样与回流都要走脱敏后的内容引用，别把用户原始输入直接写进评测集。</p>
+
+  <div class="note">
+    <p><strong>两笔容易忘的账：</strong>观测自身成本账——一个多步 Agent 每一步都产生 observation，units、存储与 ClickHouse 写入压力按步骤数而非请求数估算；采样与保留期是第一刀，而不是等账单来了再删数据。隐私账——提示词里常有订单号、手机号、合同正文，内容采集默认关闭、脱敏规则进评审清单、外置内容设独立保留期，否则"为了排障装的观测平台"会成为下一个数据合规事故的主角。</p>
+  </div>
+</section>
+
+<!-- ================= 05 今日要点 ================= -->
+<section>
+  <h2><span class="sec-num">05</span>今日要点</h2>
+  <ul class="key-points">
+    <li><strong>LLM 应用需要语义级账本，不是给 APM 加字段：</strong>trace（一次调用链）/ observation（每步推理、检索、工具）/ score（质量分数）三层模型，才答得出"当时给了模型什么、哪一步偏了"；Langfuse v4 起以 observation 为中心，用属性冗余换掉昂贵的 join。</li>
+    <li><strong>埋点优先走 OTel GenAI 语义约定：</strong><code>gen_ai.operation.name</code> 与 <code>gen_ai.provider.name</code> 必需、用量以厂商 <code>usage</code> 为准、内容采集默认关闭并显式 opt-in；语义约定仍在演进，固定 instrumentation 版本、把属性映射当版本化代码管。</li>
+    <li><strong>账单高出测算 20%~40% 是漏项而非厂商算错：</strong>系统提示词重发、重试放大 10%~15%、多轮输入二次增长、流式中断按上限计费、缓存与思考 token 分档——以响应 usage 为准、单价表自维护、六类业务标签打全、每月对账偏差压到 5% 以内。</li>
+    <li><strong>观测数据自己也是成本与合规风险：</strong>57% 的团队遥测成本已超过被监控基础设施；默认不采内容、错误/慢/高成本链路全留正常抽 1%~10%、按分级设保留期，自托管六服务栈的容量按 observation 步骤数折算。</li>
+    <li><strong>线上账本与离线仪器拼起来才是闭环：</strong>离线评测防回归、线上抽检防漂移、低分 trace 带 trace_id 回流黄金集；"看得见"到"判断好坏"的落差（89% 有可观测性 vs 37.3% 做在线评测）靠这条回流管道补上。</li>
+  </ul>
+</section>
+
+<!-- ================= 06 思考题 ================= -->
+<section>
+  <h2><span class="sec-num">06</span>架构师思考题</h2>
+
+  <details class="q-card">
+    <summary>题目：客服 Agent 月账单超预算 34%，CEO 要"三个月内成本可归因、质量可解释"——你怎么排期，又怎么证明钱花得值？</summary>
+    <div class="details-body">
+      <p>背景：你就是 01 节那家电商的架构师。现状：网关只按 API Key 汇总调用次数与总 token；Agent 一次请求约 6~8 个 observation；满意度从 4.8 掉到 3.9 后靠整体回滚收场；月账单比测算高 34%，其中重试与多轮上下文膨胀初步估算占了大头。三问：<strong>① 三期怎么排、每期硬验收是什么，为什么不能先上平台再补埋点？② 成本归因要做到什么粒度，"账算准了"的判据怎么定？③ 怎么把可观测性接到质量与评测闭环上，向 CEO 证明投入有回报？</strong></p>
+      <h4>🔍 深度解析</h4>
+      <p><strong>① 顺序纪律：先定数据模型与埋点，再上平台，最后接质量闭环。</strong>第一期（第 1~4 周）"看得见"：按 OTel GenAI 语义约定给检索、重排、生成、工具四步打 observation，固定 instrumentation 版本，<code>propagate_attributes</code> 把功能、租户、会话、提示词版本、模型档位六类维度传播到每步；同时把内容采集开关留在 <code>no_content</code>，脱敏规则与字段分级过评审。验收=一条真实请求能展开成完整调用链、每步有模型名与真实 usage、六类标签齐全，且"测算 vs 看板 vs 账单"三条曲线能画出来。<strong>不能先上平台的理由：平台只是导出器与查询层，埋点粒度错了，换任何后端都只能得到"总共花了多少"——0069 讲过埋点中立化才是议价筹码，这里同理。</strong>第二期（第 5~8 周）"算得准"：接入成本对账骨架，补单价表（含缓存写入/读取两档与私有化模型）、重试与失败独立 observation、实际应答模型对齐，跑一次"跑完 vs 中途断开"对照确认上游计费口径；同步上采样（错误/慢/单次成本超阈值全留，正常抽 5%）与保留期分级，压住 57% 那个遥测成本反超风险。验收=偏差稳定 ≤5%，且能按功能/提示词版本回答"哪次改动让账单跳了"。第三期（第 9~12 周）"判得好"：把 score 通道接上——用户反馈、抽检人评、裁判分数挂到 trace，低分链路进待回流池，人工打标后按 0077 的四类失败标签进黄金集冻结版本；CI 门槛与 5% 线上抽检对齐裁判。验收=满意度波动能在 48 小时内定位到具体步骤与提示词版本，不再靠整体回滚。</p>
+      <p><strong>② 归因粒度：从 API Key 降到 observation×业务标签，判据是对账而非看板。</strong>API Key 粒度只能回答"哪个团队花了多少"，回答不了"哪个功能、哪类用户、哪次改动、哪个模型档位"；正确做法是把成本挂在每次 generation observation 上，用六类标签做聚合维度，重试与失败单独成行（否则一次超时重试 3 次、输入被计 4 遍的钱会被摊进成功那次，永远查不出）。<strong>"账算准了"的判据不是看板数字好看，而是三条硬证据</strong>：每月"测算 vs 看板 vs 实际账单"偏差 ≤5%；能用一条 trace 复现任意一笔异常成本（含缓存命中档、重试次数、实际应答模型）；成本从"按 Key 分摊"变成"按功能/版本可下钻"，且下钻结果与财务口径一致。补一句反直觉的：把观测自身成本（units、ClickHouse 写入、对象存储）也计入这笔账，否则会出现"为了省 34% 的账单，多养一套比它更贵的观测栈"。</p>
+      <p><strong>③ 向 CEO 证明回报，靠的是把"看不见"折算成三类可量化的损失。</strong>第一类是故障成本：过去两周定位不了只能整体回滚，等于把一周内所有有效改动一起赔掉——用 MTTR 与回滚次数做前后对比，可观测性上线后"48 小时内定位到步骤"就是硬指标。第二类是浪费成本：34% 的偏差里，重试放大与上下文膨胀属于改代码就能降的部分（前者加重试上限与指数退避、后者上对话摘要与超长会话强制开新会话），把这部分单列成"已回收金额"，比谈"平台能力"有说服力得多。第三类是质量—成本联合账：光看每千次会话成本没有意义，要看"每次成功解决的成本"——把 score 与 cost 放在同一张看板上，才能回答"贵了两毛但解决率涨了十五个点，值不值"。<strong>这套说法的架构判断在于：可观测性从来不是监控部门的开销，而是让"评测有线上样本、路由有决策证据、成本有归因维度"的共用底座——它把 0077 的离线仪器、0060 的路由比价、0059 的网关预算三件事接成同一条证据链。</strong>长期机制上，把成本偏差、score 分布、失败分类分布三样东西设 owner、进季度复盘，像管数据库 schema 一样管这套语义约定，成本与质量才不会在下一次模型升版时重新变成黑盒。</p>
+    </div>
+  </details>
+</section>
+
+<!-- ================= 07 参考 ================= -->
+<section>
+  <h2><span class="sec-num">07</span>参考与延伸</h2>
+  <div class="note">
+    <p><strong>本期 primary source：</strong><a href="https://opentelemetry.io/docs/specs/semconv/gen-ai/" target="_blank" rel="noopener">OpenTelemetry GenAI 语义约定官方规范</a>（opentelemetry.io/docs/specs/semconv/gen-ai/·生成式 AI span 属性、用量上报口径、内容采集 opt-in、评测结果事件的一手出处，RESOURCES.md AI 段）。</p>
+    <p>延伸：<a href="https://langfuse.com/docs" target="_blank" rel="noopener">Langfuse 官方文档</a>（tracing 数据模型、v3→v4 迁移、成本追踪、OTLP 端点与自托管部署）、Splunk/Cisco《State of Observability 2026》（2050 人·10 国）、LangChain 2026 Agent 调查报告、<a href="0069-opentelemetry-observability.html">0069 OTel 可观测性标准化</a>（通用信号与 Collector 管道）、<a href="0059-ai-gateway.html">0059 AI 网关</a>（入口策略执行）、<a href="0060-model-routing-token-cost-governance.html">0060 多模型路由</a>（路由比价与记账）、<a href="0077-rag-evaluation-ragas.html">0077 RAG 评测</a>（离线仪器与黄金集回流）、<a href="0071-hallucination-guardrails.html">0071 幻觉治理</a>（score 通道的质量防线）。</p>
+  </div>
+</section>
+
+<nav class="lesson-nav">
+  <a href="0077-rag-evaluation-ragas.html">← 上一期：RAG 评测与 LLM 裁判</a>
+  <a href="../index.html">课程目录 ↑</a>
+</nav>
+
+<footer class="lesson-foot">
+  <p>每日架构师微课程 · 第 78 期 · AI 大模型应用系列 · 下期回十类技术栈循环</p>
+  <p>🤖 有疑问随时回来问你的 AI 老师。</p>
+</footer>
+
+</body>
+</html>
